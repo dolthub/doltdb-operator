@@ -98,8 +98,6 @@ func (r *Reconciler) ReconcileDoltRBAC(ctx context.Context, doltdb *doltv1alpha.
 	return nil
 }
 
-const verbGet = "get"
-
 // reconcileRole ensures that a Role exists for the given DoltDB.
 func (r *Reconciler) reconcileRole(ctx context.Context, key types.NamespacedName, doltdb *doltv1alpha.DoltDB) (*rbacv1.Role, error) {
 	var existingRole rbacv1.Role
@@ -120,7 +118,7 @@ func (r *Reconciler) reconcileRole(ctx context.Context, key types.NamespacedName
 				"doltdbs",
 			},
 			Verbs: []string{
-				verbGet,
+				"get",
 			},
 		},
 		{
@@ -131,7 +129,7 @@ func (r *Reconciler) reconcileRole(ctx context.Context, key types.NamespacedName
 				"pods",
 			},
 			Verbs: []string{
-				verbGet,
+				"get",
 			},
 		},
 		{
@@ -142,7 +140,7 @@ func (r *Reconciler) reconcileRole(ctx context.Context, key types.NamespacedName
 				"volumesnapshots",
 			},
 			Verbs: []string{
-				verbGet, "list", "watch", "create", "update", "patch", "delete",
+				"get", "list", "watch", "create", "update", "patch", "delete",
 			},
 		},
 	}

@@ -31,8 +31,6 @@ const (
 	DoltDataMountPath   = "/db"
 	DoltConfigMountPath = "/etc/doltdb"
 
-	shellPath = "/bin/sh"
-
 	DefaultLivenessProbeInitialDelaySeconds  = 60
 	DefaultReadinessProbeInitialDelaySeconds = 40
 	DefaultProbePeriodSeconds                = 10
@@ -206,7 +204,7 @@ fi
 	}
 
 	command := []string{
-		shellPath,
+		"/bin/sh",
 		"-c",
 		strings.Join(commands, "\n"),
 	}
@@ -253,7 +251,7 @@ func doltReadinessProbe(probe *corev1.Probe, listener doltv1alpha.Listener) *cor
 		ProbeHandler: corev1.ProbeHandler{
 			Exec: &corev1.ExecAction{
 				Command: []string{
-					shellPath,
+					"/bin/sh",
 					"-c",
 					fmt.Sprintf(
 						`dolt --host 127.0.0.1 -u "$DOLT_USERNAME" -p "$DOLT_PASSWORD" --port %d --no-tls sql -q 'select current_timestamp();'`,
@@ -284,7 +282,7 @@ func doltLivenessProbe(probe *corev1.Probe, listener doltv1alpha.Listener) *core
 		ProbeHandler: corev1.ProbeHandler{
 			Exec: &corev1.ExecAction{
 				Command: []string{
-					shellPath,
+					"/bin/sh",
 					"-c",
 					fmt.Sprintf(
 						`dolt --host 127.0.0.1 -u "$DOLT_USERNAME" -p "$DOLT_PASSWORD" --port %d --no-tls sql -q 'select current_timestamp();'`,
@@ -325,7 +323,7 @@ func doltLifecycle(doltdb *doltv1alpha.DoltDB) *corev1.Lifecycle {
 	return &corev1.Lifecycle{
 		PreStop: &corev1.LifecycleHandler{
 			Exec: &corev1.ExecAction{
-				Command: []string{shellPath, "-c", preStopCmd},
+				Command: []string{"/bin/sh", "-c", preStopCmd},
 			},
 		},
 	}

@@ -29,10 +29,13 @@ linters:
     revive:
       rules:
         - name: comment-spacings
-    # Intentional relaxation vs. main: goconst in golangci-lint v2 flags 135 repeated literals in
-    # test fixtures that v1.63.4 did not; production code keeps the default thresholds.
+    # golangci-lint v2's goconst flags literals that v1.63.4 did not. Skip test fixtures and
+    # self-describing values (shell path, RBAC verbs): a named constant would only add indirection.
     goconst:
       ignore-tests: true
+      ignore-string-values:
+        - "^/bin/sh$"
+        - "^(get|list|watch|create|update|patch|delete)$"
     gocyclo:
       min-complexity: 22
     lll:
