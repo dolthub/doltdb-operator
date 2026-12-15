@@ -29,6 +29,10 @@ linters:
     revive:
       rules:
         - name: comment-spacings
+    # Match the legacy goconst output: ignore test fixtures and require six production occurrences.
+    goconst:
+      ignore-tests: true
+      min-occurrences: 6
     gocyclo:
       min-complexity: 22
     lll:
@@ -42,6 +46,22 @@ linters:
   exclusions:
     presets: []
     rules:
+      # Preserve the prior staticcheck baseline: these report style/quick-fix suggestions only.
+      - linters:
+          - staticcheck
+        text: "ST1019|QF1008|QF1009|QF1012"
+      # Keep existing API registration, event, and immediate-requeue semantics until intentionally migrated.
+      - path: "api/v1alpha/groupversion_info.go"
+        linters:
+          - staticcheck
+        text: "SA1019.*scheme.Builder"
+      - path: "(cmd/main.go|internal/controller/suite_test.go)"
+        linters:
+          - staticcheck
+        text: "SA1019.*GetEventRecorderFor"
+      - linters:
+          - staticcheck
+        text: "SA1019.*Requeue"
       - path: "api/*"
         linters:
           - lll

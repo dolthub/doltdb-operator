@@ -186,12 +186,9 @@ func doltContainers(doltdb *doltv1alpha.DoltDB) []corev1.Container {
 }
 
 func doltInitContainers(doltdb *doltv1alpha.DoltDB) []corev1.Container {
-	var commands []string
-
 	doltdb.Spec.GlobalConfig.ApplyDefaults()
 
-	commands = append(
-		commands,
+	commands := []string{
 		fmt.Sprintf("dolt config --global --add user.name \"%s\"", doltdb.Spec.GlobalConfig.CommitAuthor.Name),
 		fmt.Sprintf("dolt config --global --add user.email \"%s\"", doltdb.Spec.GlobalConfig.CommitAuthor.Email),
 		fmt.Sprintf(
@@ -204,7 +201,7 @@ if [ -n "$DOLT_PASSWORD" -a ! -f .doltcfg/privileges.db ]; then
 	dolt sql -q "create user '$DOLT_USERNAME' identified by '$DOLT_PASSWORD'; grant all privileges on *.* to '$DOLT_USERNAME' with grant option;"
 fi
 `,
-	)
+	}
 
 	command := []string{
 		"/bin/sh",
