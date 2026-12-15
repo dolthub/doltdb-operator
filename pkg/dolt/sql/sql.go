@@ -74,6 +74,10 @@ type Client struct {
 }
 
 func NewClient(clientOpts ...Opt) (*Client, error) {
+	return newClient(context.Background(), clientOpts...)
+}
+
+func newClient(ctx context.Context, clientOpts ...Opt) (*Client, error) {
 	opts := Opts{}
 	for _, setOpt := range clientOpts {
 		setOpt(&opts)
@@ -82,7 +86,7 @@ func NewClient(clientOpts ...Opt) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error building DSN: %v", err)
 	}
-	db, err := Connect(dsn)
+	db, err := connect(ctx, dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -107,27 +111,27 @@ func NewClientWithDoltDB(ctx context.Context, doltdb *doltv1alpha.DoltDB, refRes
 		serviceName = doltdb.ServiceKey().Name
 	}
 
-	opts := []Opt{
+	opts := make([]Opt, 0, 4+len(clientOpts))
+	opts = append(opts,
 		WithUsername(username),
 		WithPassword(password),
 		WitHost(statefulset.ServiceFQDNWithService(doltdb.ObjectMeta, serviceName)),
 		WithPort(doltdb.Spec.Server.Listener.Port),
-	}
+	)
 	opts = append(opts, clientOpts...)
-	return NewClient(opts...)
+	return newClient(ctx, opts...)
 }
 
 func NewInternalClientWithPodIndex(ctx context.Context, doltdb *doltv1alpha.DoltDB, refResolver *refresolver.RefResolver,
 	podIndex int, clientOpts ...Opt) (*Client, error) {
-	opts := []Opt{
-		WitHost(
-			statefulset.PodFQDNWithService(
-				doltdb.ObjectMeta,
-				podIndex,
-				doltdb.InternalServiceKey().Name,
-			),
+	opts := make([]Opt, 0, 1+len(clientOpts))
+	opts = append(opts, WitHost(
+		statefulset.PodFQDNWithService(
+			doltdb.ObjectMeta,
+			podIndex,
+			doltdb.InternalServiceKey().Name,
 		),
-	}
+	))
 	opts = append(opts, clientOpts...)
 	return NewClientWithDoltDB(ctx, doltdb, refResolver, opts...)
 }
@@ -161,11 +165,15 @@ func BuildDSN(opts Opts) (string, error) {
 }
 
 func Connect(dsn string) (*sql.DB, error) {
+	return connect(context.Background(), dsn)
+}
+
+func connect(ctx context.Context, dsn string) (*sql.DB, error) {
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, err
 	}
-	if err := db.Ping(); err != nil {
+	if err := db.PingContext(ctx); err != nil {
 		return nil, err
 	}
 	return db, nil
@@ -176,7 +184,7 @@ func ConnectWithOpts(opts Opts) (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error building DSN: %v", err)
 	}
-	return Connect(dsn)
+	return connect(context.Background(), dsn)
 }
 
 func (c *Client) Close() error {

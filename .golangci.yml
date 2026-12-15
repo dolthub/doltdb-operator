@@ -1,41 +1,11 @@
+version: "2"
+
 run:
   timeout: 5m
   allow-parallel-runners: true
 
-linters-settings:
-  revive:
-    rules:
-      - name: comment-spacings
-  gocyclo:
-    min-complexity: 22
-  lll:
-    line-length: 145
-  nestif:
-    min-complexity: 12
-  misspell:
-    locale: US
-  unparam:
-    check-exported: true
-
-issues:
-  # don't skip warning about doc comments
-  # don't exclude the default set of lint
-  exclude-use-default: false
-  # restore some of the defaults
-  # (fill in the rest as needed)
-  exclude-rules:
-    - path: "api/*"
-      linters:
-        - lll
-    - path: "internal/*"
-      linters:
-        - dupl
-    - path: ".*_test*"
-      linters:
-        - dupl
-
 linters:
-  disable-all: true
+  default: none
   enable:
     - dupl
     - errcheck
@@ -43,9 +13,6 @@ linters:
     - ginkgolinter
     - goconst
     - gocyclo
-    - gofmt
-    - goimports
-    - gosimple
     - govet
     - ineffassign
     - lll
@@ -54,8 +21,61 @@ linters:
     - prealloc
     - revive
     - staticcheck
-    - typecheck
     - unconvert
     - bodyclose
     - unused
     - noctx
+  settings:
+    revive:
+      rules:
+        - name: comment-spacings
+    # golangci-lint v2's goconst flags literals that v1.63.4 did not. Skip test fixtures and
+    # self-describing values (shell path, RBAC verbs): a named constant would only add indirection.
+    goconst:
+      ignore-tests: true
+      ignore-string-values:
+        - "^/bin/sh$"
+        - "^(get|list|watch|create|update|patch|delete)$"
+    gocyclo:
+      min-complexity: 22
+    lll:
+      line-length: 145
+    nestif:
+      min-complexity: 12
+    misspell:
+      locale: US
+    unparam:
+      check-exported: true
+  exclusions:
+    presets: []
+    rules:
+      # Preserve the prior staticcheck baseline: these report style/quick-fix suggestions only.
+      - linters:
+          - staticcheck
+        text: "ST1019|QF1008|QF1009|QF1012"
+      # Keep existing API registration, event, and immediate-requeue semantics until intentionally migrated.
+      - path: "api/v1alpha/groupversion_info.go"
+        linters:
+          - staticcheck
+        text: "SA1019.*scheme.Builder"
+      - path: "(cmd/main.go|internal/controller/suite_test.go)"
+        linters:
+          - staticcheck
+        text: "SA1019.*GetEventRecorderFor"
+      - linters:
+          - staticcheck
+        text: "SA1019.*Requeue"
+      - path: "api/*"
+        linters:
+          - lll
+      - path: "internal/*"
+        linters:
+          - dupl
+      - path: ".*_test*"
+        linters:
+          - dupl
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
