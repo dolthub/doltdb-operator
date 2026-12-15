@@ -1,41 +1,11 @@
+version: "2"
+
 run:
   timeout: 5m
   allow-parallel-runners: true
 
-linters-settings:
-  revive:
-    rules:
-      - name: comment-spacings
-  gocyclo:
-    min-complexity: 22
-  lll:
-    line-length: 145
-  nestif:
-    min-complexity: 12
-  misspell:
-    locale: US
-  unparam:
-    check-exported: true
-
-issues:
-  # don't skip warning about doc comments
-  # don't exclude the default set of lint
-  exclude-use-default: false
-  # restore some of the defaults
-  # (fill in the rest as needed)
-  exclude-rules:
-    - path: "api/*"
-      linters:
-        - lll
-    - path: "internal/*"
-      linters:
-        - dupl
-    - path: ".*_test*"
-      linters:
-        - dupl
-
 linters:
-  disable-all: true
+  default: none
   enable:
     - dupl
     - errcheck
@@ -43,9 +13,6 @@ linters:
     - ginkgolinter
     - goconst
     - gocyclo
-    - gofmt
-    - goimports
-    - gosimple
     - govet
     - ineffassign
     - lll
@@ -54,8 +21,38 @@ linters:
     - prealloc
     - revive
     - staticcheck
-    - typecheck
     - unconvert
     - bodyclose
     - unused
     - noctx
+  settings:
+    revive:
+      rules:
+        - name: comment-spacings
+    gocyclo:
+      min-complexity: 22
+    lll:
+      line-length: 145
+    nestif:
+      min-complexity: 12
+    misspell:
+      locale: US
+    unparam:
+      check-exported: true
+  exclusions:
+    presets: []
+    rules:
+      - path: "api/*"
+        linters:
+          - lll
+      - path: "internal/*"
+        linters:
+          - dupl
+      - path: ".*_test*"
+        linters:
+          - dupl
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

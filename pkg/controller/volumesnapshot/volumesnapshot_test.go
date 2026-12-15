@@ -151,6 +151,10 @@ func (m *MockKubernetesClient) Create(ctx context.Context, obj client.Object, op
 	args := m.Called(ctx, obj)
 	return args.Error(0)
 }
+func (m *MockKubernetesClient) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+	args := m.Called(ctx, obj, opts)
+	return args.Error(0)
+}
 
 func (m *MockKubernetesClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
 	args := m.Called(ctx, obj, opts)
