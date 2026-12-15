@@ -89,7 +89,7 @@ func buildContainerSpec(options CronJobOpts, snapshot doltv1alpha.Snapshot) []co
 			Name:  options.Key.Name,
 			Image: fmt.Sprintf("%s:%s", snapshot.Spec.Image, snapshot.Spec.Version),
 			Command: []string{
-				"/bin/sh",
+				shellPath,
 				"-c",
 				"export DATE=$(date +%s) && envsubst < /tmp/" + ConfigmapKey + " | kubectl apply -f -",
 			},

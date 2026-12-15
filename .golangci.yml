@@ -29,10 +29,10 @@ linters:
     revive:
       rules:
         - name: comment-spacings
-    # Match the legacy goconst output: ignore test fixtures and require six production occurrences.
+    # Intentional relaxation vs. main: goconst in golangci-lint v2 flags 135 repeated literals in
+    # test fixtures that v1.63.4 did not; production code keeps the default thresholds.
     goconst:
       ignore-tests: true
-      min-occurrences: 6
     gocyclo:
       min-complexity: 22
     lll:
