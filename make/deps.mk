@@ -115,6 +115,5 @@ install-kustomize-ci:
 
 .PHONY: install-go-ci
 install-go-ci: GO_VERSION ?= 1.27.5
-
 install-go-ci:
 	curl -LO https://go.dev/dl/go$(GO_VERSION).linux-amd64.tar.gz && tar -C /usr/local -xvzf go$(GO_VERSION).linux-amd64.tar.gz

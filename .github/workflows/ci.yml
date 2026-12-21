@@ -130,7 +130,6 @@ jobs:
       - name: Install helm-docs
         run: |
           HELM_DOCS_VERSION="1.15.1"
-
           curl -fsSL "https://github.com/norwoodj/helm-docs/releases/download/v${HELM_DOCS_VERSION}/helm-docs_${HELM_DOCS_VERSION}_Linux_x86_64.tar.gz" | tar -xzv helm-docs
           sudo mv helm-docs /usr/local/bin/helm-docs
 
