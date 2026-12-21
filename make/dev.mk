@@ -69,14 +69,14 @@ vet: ## Run go vet against code.
 
 .PHONY: lint
 lint: golines golangci-lint ## Run golangci-lint linter
-	# Kubebuilder markers are directives; golines comment shortening can split them.
+	@# Kubebuilder markers are directives; golines comment shortening can split them.
 	$(GOLINES) --max-len=140 --tab-len=2 --dry-run --chain-split-dots pkg/ internal/ cmd/ api/
 	$(GOLANGCI_LINT) run -v --color always
 	
 
 .PHONY: lint-fix
 lint-fix: golines golangci-lint add-copyright ## Run golangci-lint linter and perform fixes
-	# Kubebuilder markers are directives; golines comment shortening can split them.
+	@# Kubebuilder markers are directives; golines comment shortening can split them.
 	$(GOLINES) --max-len=140 --tab-len=2 --chain-split-dots --write-output pkg/ internal/ cmd/ api/
 	$(GOLANGCI_LINT) run --fix -v
 
