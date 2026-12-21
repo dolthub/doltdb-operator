@@ -153,7 +153,7 @@ dbState, err := client.GetDBState(ctx)
 ## Conventions
 
 ### Code Style
-- **Go version**: 1.23+
+- **Go version**: 1.27.5+
 - **Line length**: 140 characters max (enforced by `golines`)
 - **Import grouping**: stdlib, then external, then internal (enforced by `goimports`)
 - **Error handling**: Use `fmt.Errorf("context: %w", err)` for wrapping; `errors.Join` for multiple errors

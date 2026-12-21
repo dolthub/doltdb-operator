@@ -16,15 +16,12 @@ KIND ?= kind
 TILT ?= $(or $(wildcard $(LOCALBIN)/tilt),tilt)
 
 ## Tool Versions
-KUSTOMIZE_VERSION ?= v5.4.3
-CONTROLLER_TOOLS_VERSION ?= v0.16.1
-ENVTEST_VERSION ?= release-0.19
-GOLANGCI_LINT_VERSION ?= v1.63.4
-GOLINES_VERSION ?= latest
+KUSTOMIZE_VERSION ?= v5.8.3
+CONTROLLER_TOOLS_VERSION ?= v0.23.0
+ENVTEST_VERSION ?= v0.25.3
+GOLANGCI_LINT_VERSION ?= v2.16.0
+GOLINES_VERSION ?= v0.16.1
 KIND_VERSION ?= v0.33.0
-## controller-gen v0.16.1 does not compile with Go 1.24 or newer, so it is built with this toolchain.
-## The go command downloads the toolchain automatically when it is not installed.
-CONTROLLER_GEN_GOTOOLCHAIN ?= go1.23.12
 
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
@@ -33,7 +30,6 @@ $(KUSTOMIZE): $(LOCALBIN)
 
 .PHONY: controller-gen
 controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.
-$(CONTROLLER_GEN): export GOTOOLCHAIN = $(CONTROLLER_GEN_GOTOOLCHAIN)
 $(CONTROLLER_GEN): $(LOCALBIN)
 	$(call go-install-tool,$(CONTROLLER_GEN),sigs.k8s.io/controller-tools/cmd/controller-gen,$(CONTROLLER_TOOLS_VERSION))
 
@@ -45,12 +41,12 @@ $(ENVTEST): $(LOCALBIN)
 .PHONY: golangci-lint
 golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
 $(GOLANGCI_LINT): $(LOCALBIN)
-	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
+	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/v2/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
 
 .PHONY: golines
 golangci-lint: $(GOLINES) ## Download golines locally if necessary.
 $(GOLINES): $(LOCALBIN)
-	$(call go-install-tool,$(GOLINES),github.com/segmentio/golines,$(GOLINES_VERSION))
+	$(call go-install-tool,$(GOLINES),github.com/golangci/golines,$(GOLINES_VERSION))
 
 .PHONY: kubectl
 kubectl: ## Download kubectl locally if necessary.
@@ -60,7 +56,7 @@ ifeq (,$(shell which kubectl 2>/dev/null))
 	set -e ;\
 	mkdir -p $(dir $(KUBECTL)) ;\
 	OS=$(shell go env GOOS) && ARCH=$(shell go env GOARCH) && \
-	curl -sSLo $(KUBECTL) https://dl.k8s.io/release/v1.36.4/bin/$${OS}/$${ARCH}/kubectl ;\
+	curl -sSLo $(KUBECTL) https://dl.k8s.io/release/v1.37.4/bin/$${OS}/$${ARCH}/kubectl ;\
 	chmod +x $(KUBECTL) ;\
 	}
 else
@@ -102,18 +98,19 @@ endef
 
 
 .PHONY: install-tilt-ci
-install-tilt-ci: TILT_VERSION ?= 0.33.21
+install-tilt-ci: TILT_VERSION ?= 0.38.0
 install-tilt-ci:
 	curl -fsSL https://github.com/tilt-dev/tilt/releases/download/v$(TILT_VERSION)/tilt.$(TILT_VERSION).linux-alpine.x86_64.tar.gz | tar -xzv tilt && \
 	mv tilt /usr/local/bin/tilt
 
 .PHONY: install-kustomize-ci
-install-kustomize-ci: KUSTOMIZE_VERSION ?= v5.5.0
+install-kustomize-ci: KUSTOMIZE_VERSION ?= v5.8.3
 install-kustomize-ci:
 	curl -fsSL https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize/$(KUSTOMIZE_VERSION)/kustomize_$(KUSTOMIZE_VERSION)_linux_amd64.tar.gz | tar -xzv kustomize && \
 	mv kustomize /usr/local/bin/kustomize
 
 .PHONY: install-go-ci
-install-go-ci: GO_VERSION ?= 1.23.3
+install-go-ci: GO_VERSION ?= 1.27.5
 install-go-ci:
-	curl -LO https://go.dev/dl/go$(GO_VERSION).linux-amd64.tar.gz && tar -C /usr/local -xvzf go$(GO_VERSION).linux-amd64.tar.gz
+	@# Extracting over an existing Go tree leaves stale files from the old release, so remove it first.
+	curl -LO https://go.dev/dl/go$(GO_VERSION).linux-amd64.tar.gz && rm -rf /usr/local/go && tar -C /usr/local -xvzf go$(GO_VERSION).linux-amd64.tar.gz

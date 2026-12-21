@@ -163,7 +163,7 @@ make tiltci         # Run integration tests
 
 ### Local Tilt Development
 
-Local development requires Go 1.23 or newer, Docker, kubectl, Kind 0.33 or newer, and Tilt. `controller-gen` v0.16.1 does not compile with Go 1.24 or newer, so `make` builds it with Go 1.23.12, which the `go` command downloads automatically. `kind` must be on `PATH`, because Tilt uses it to load the operator image into the cluster. `make` uses `bin/tilt` when it exists and otherwise `tilt` from `PATH`.
+Local development requires Go 1.27.5 or newer, Docker, kubectl, Kind 0.33 or newer, and Tilt. `kind` must be on `PATH`, because Tilt uses it to load the operator image into the cluster. `make` uses `bin/tilt` when it exists and otherwise `tilt` from `PATH`.
 
 ```sh
 make local-dev-up    # Create/reuse the cluster and start Tilt in this terminal
