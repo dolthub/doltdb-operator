@@ -174,7 +174,8 @@ func connect(ctx context.Context, dsn string) (*sql.DB, error) {
 		return nil, err
 	}
 	if err := db.PingContext(ctx); err != nil {
-		return nil, err
+		// Close the pool, or every failed connection attempt leaks it and its connection opener goroutine.
+		return nil, errors.Join(err, db.Close())
 	}
 	return db, nil
 }
