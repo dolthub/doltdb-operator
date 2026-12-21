@@ -107,6 +107,7 @@ var _ = BeforeSuite(func() {
 	client := k8sManager.GetClient()
 	scheme := k8sManager.GetScheme()
 	replRecorder := k8sManager.GetEventRecorderFor("replication")
+	stsRecorder := k8sManager.GetEventRecorderFor("statefulset")
 
 	builder := builder.NewBuilder(scheme)
 	refResolver = refresolver.New(k8sClient)
@@ -116,7 +117,7 @@ var _ = BeforeSuite(func() {
 	rbacReconciler := rbac.NewReconciler(client, builder)
 	configMapReconciler := configmap.NewReconciler(client, builder)
 	serviceReconciler := service.NewReconciler(client)
-	statefulSetReconciler := statefulset.NewReconciler(client, refResolver, builder)
+	statefulSetReconciler := statefulset.NewReconciler(client, refResolver, builder, statefulset.WithEventRecorder(stsRecorder))
 	statusReconciler := status.NewReconciler(client, refResolver)
 	storageReconciler := storage.NewReconciler(client, statefulSetReconciler)
 	replConfig := replication.NewReplicationConfig(client, builder)
