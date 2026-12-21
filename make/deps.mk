@@ -13,7 +13,7 @@ ENVTEST ?= $(LOCALBIN)/setup-envtest
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
 GOLINES = $(LOCALBIN)/golines
 KIND ?= kind
-TILT ?= $(LOCALBIN)/tilt
+TILT ?= $(or $(wildcard $(LOCALBIN)/tilt),tilt)
 
 ## Tool Versions
 KUSTOMIZE_VERSION ?= v5.4.3
@@ -22,6 +22,9 @@ ENVTEST_VERSION ?= release-0.19
 GOLANGCI_LINT_VERSION ?= v1.63.4
 GOLINES_VERSION ?= latest
 KIND_VERSION ?= v0.33.0
+## controller-gen v0.16.1 does not compile with Go 1.24 or newer, so it is built with this toolchain.
+## The go command downloads the toolchain automatically when it is not installed.
+CONTROLLER_GEN_GOTOOLCHAIN ?= go1.23.12
 
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
@@ -30,6 +33,7 @@ $(KUSTOMIZE): $(LOCALBIN)
 
 .PHONY: controller-gen
 controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.
+$(CONTROLLER_GEN): export GOTOOLCHAIN = $(CONTROLLER_GEN_GOTOOLCHAIN)
 $(CONTROLLER_GEN): $(LOCALBIN)
 	$(call go-install-tool,$(CONTROLLER_GEN),sigs.k8s.io/controller-tools/cmd/controller-gen,$(CONTROLLER_TOOLS_VERSION))
 

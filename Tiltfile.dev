@@ -1,29 +1,131 @@
-load('ext://git_resource', 'git_checkout')
-load('ext://namespace', 'namespace_create', 'namespace_inject')
-load('ext://helm_remote', 'helm_remote')
-load('ext://helm_resource', 'helm_resource', 'helm_repo')
+# Only deploy to the dedicated cluster that make local-dev-up creates.
+local_dev_context = 'kind-doltdb-local'
+if k8s_context() != local_dev_context:
+  fail('Tiltfile.dev only deploys to %s, but the current context is %s. Run make local-dev-up instead.' % (
+    local_dev_context,
+    k8s_context(),
+  ))
 
-local_resource('Install Kustomize', cmd='make kustomize', deps=['Makefile', 'make/*'])
-local_resource('Go Deps', cmd='make vendor', deps=['Makefile', 'go.mod', 'go.sum'])
-local_resource('Build manifests', cmd='make manifests', deps=['Makefile', 'make/*', 'api/*'])
-local_resource('Generate CRDs', cmd='make generate', deps=['Makefile', 'make/*', 'api/*'])
-local_resource('Install CRDs', cmd='make install', deps=['Makefile', 'make/*', 'api/*'])
+# Local setup
+make_deps = ['Makefile', 'make']
+codegen_deps = make_deps + ['api']
+# make manifests also generates the operator RBAC from the +kubebuilder:rbac markers on the controllers.
+manifest_deps = codegen_deps + ['internal/controller']
+istio_enabled = os.getenv('ISTIO_ENABLED') == 'true'
 
-docker_build('localhost:5000/doltdb-operator:local', '.', dockerfile="Dockerfile")
+# Ignore generated output to prevent code generation from retriggering itself.
+codegen_ignores = ['api/v1alpha/zz_generated.deepcopy.go']
 
+local_resource('Kustomize installation', cmd='make kustomize', deps=make_deps, labels=['setup'])
+# controller-gen loads packages with go list, which uses vendor/ when it exists. Keep an existing vendor/ in sync with go.mod.
+local_resource(
+  'Go vendor sync',
+  cmd='if [ -f vendor/modules.txt ]; then make vendor; fi',
+  deps=['go.mod', 'go.sum'],
+  labels=['setup'],
+)
+local_resource(
+  'DeepCopy generation',
+  cmd='make generate',
+  deps=codegen_deps,
+  ignore=codegen_ignores,
+  resource_deps=['Go vendor sync'],
+  labels=['setup'],
+)
+# make install runs make manifests before applying the CRDs.
+local_resource(
+  'CRD installation',
+  cmd='make install',
+  deps=manifest_deps,
+  ignore=codegen_ignores,
+  resource_deps=['Kustomize installation', 'DeepCopy generation'],
+  labels=['setup'],
+)
+
+if istio_enabled:
+  local_resource(
+    'Istio installation',
+    cmd='make install-istio',
+    deps=['Makefile', 'make/dev.mk'],
+    resource_deps=['CRD installation'],
+    labels=['setup'],
+  )
+
+external_operator_image = os.getenv('LOCAL_DEV_OPERATOR_IMAGE')
+if external_operator_image:
+  warn('Using external operator image %s; local build skipped' % external_operator_image)
+  operator_image = external_operator_image
+else:
+  operator_image = 'localhost:5000/doltdb-operator:local'
+  # Limit the build context to what the Dockerfile copies, so codegen output and docs do not trigger rebuilds.
+  docker_build(
+    operator_image,
+    '.',
+    dockerfile='Dockerfile',
+    only=['Dockerfile', 'go.mod', 'go.sum', 'cmd', 'api', 'internal/controller', 'pkg'],
+  )
+
+# Cluster prerequisites
 k8s_yaml([
-  'hack/manifests/storageclass.yaml', 
+  'hack/manifests/storageclass.yaml',
   'hack/manifests/e2e/snapshot.storage.k8s.io_volumesnapshots.yaml',
   'hack/manifests/doltdb-secret.yaml',
 ])
-
 k8s_resource(
   objects=[
     'standard-resize:storageclass',
     'volumesnapshots.snapshot.storage.k8s.io:customresourcedefinition',
     'dolt-credentials:secret',
   ],
-  new_name='Storage Class & Snapshotter CRDs'
+  new_name='DoltDB Prerequisites',
+  labels=['platform'],
 )
 
-k8s_yaml(kustomize('config/default'))
+# Operator
+operator_manifests = []
+for manifest in decode_yaml_stream(kustomize('config/default')):
+  # CRD installation already applies the CRDs. Leaving them out here stops Tilt from applying them a second time
+  # and from deleting them, and every DoltDB resource with them, on tilt down.
+  if manifest['kind'] == 'CustomResourceDefinition':
+    continue
+  if manifest['kind'] == 'Deployment':
+    manifest['spec']['replicas'] = 2
+    for container in manifest['spec']['template']['spec']['containers']:
+      if container['name'] == 'manager':
+        container['image'] = operator_image
+        if external_operator_image:
+          # Use an image loaded with kind load even when its tag is latest or omitted.
+          container['imagePullPolicy'] = 'IfNotPresent'
+  operator_manifests.append(manifest)
+k8s_yaml(encode_yaml_stream(operator_manifests))
+# Tilt already associates the Deployment and Service with the operator workload.
+operator_objects = [
+  '%s:%s' % (obj['metadata']['name'], obj['kind'].lower())
+  for obj in operator_manifests
+  if obj['kind'] not in ['Deployment', 'Service']
+]
+operator_resource_deps = ['CRD installation']
+if istio_enabled:
+  operator_resource_deps = operator_resource_deps + ['Istio installation']
+k8s_resource(
+  workload='doltdb-operator-controller-manager',
+  objects=operator_objects,
+  new_name='DoltDB Operator',
+  resource_deps=operator_resource_deps,
+  labels=['platform'],
+)
+
+# DoltDB cluster
+# Default to the engine the integration tests use (DOLTDB_ENGINE_VERSION from the Makefile).
+dolt_engine_version = os.getenv('LOCAL_DEV_DOLTDB_ENGINE_VERSION') or os.getenv('DOLTDB_ENGINE_VERSION')
+dolt_manifests = decode_yaml_stream(read_file('hack/manifests/doltdb-local-dev.yaml'))
+for manifest in dolt_manifests:
+  if manifest['kind'] == 'DoltDB' and dolt_engine_version:
+    manifest['spec']['engineVersion'] = dolt_engine_version
+k8s_yaml(encode_yaml_stream(dolt_manifests))
+k8s_resource(
+  new_name='DoltDB Cluster',
+  objects=['dolt:doltdb'],
+  resource_deps=['DoltDB Prerequisites', 'DoltDB Operator'],
+  labels=['database'],
+)
