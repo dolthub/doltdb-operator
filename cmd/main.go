@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/config"
@@ -127,6 +128,10 @@ func main() {
 		LeaderElectionID:       leaderElectionID,
 		Controller: config.Controller{
 			MaxConcurrentReconciles: maxConcurrentReconciles,
+			// controller-runtime v0.25 defaults to the priority queue, which queues objects from the initial list at low
+			// priority and keeps that priority on requeue. Keep the standard work queue so failover and switchover
+			// reconciles are not delayed after an operator restart or leader change.
+			UsePriorityQueue: ptr.To(false),
 		},
 	}
 
