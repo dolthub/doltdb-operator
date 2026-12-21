@@ -22,9 +22,6 @@ ENVTEST_VERSION ?= v0.25.3
 GOLANGCI_LINT_VERSION ?= v2.16.0
 GOLINES_VERSION ?= v0.16.1
 KIND_VERSION ?= v0.33.0
-## controller-gen v0.16.1 does not compile with Go 1.24 or newer, so it is built with this toolchain.
-## The go command downloads the toolchain automatically when it is not installed.
-CONTROLLER_GEN_GOTOOLCHAIN ?= go1.23.12
 
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
@@ -33,7 +30,6 @@ $(KUSTOMIZE): $(LOCALBIN)
 
 .PHONY: controller-gen
 controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.
-$(CONTROLLER_GEN): export GOTOOLCHAIN = $(CONTROLLER_GEN_GOTOOLCHAIN)
 $(CONTROLLER_GEN): $(LOCALBIN)
 	$(call go-install-tool,$(CONTROLLER_GEN),sigs.k8s.io/controller-tools/cmd/controller-gen,$(CONTROLLER_TOOLS_VERSION))
 
@@ -116,4 +112,5 @@ install-kustomize-ci:
 .PHONY: install-go-ci
 install-go-ci: GO_VERSION ?= 1.27.5
 install-go-ci:
-	curl -LO https://go.dev/dl/go$(GO_VERSION).linux-amd64.tar.gz && tar -C /usr/local -xvzf go$(GO_VERSION).linux-amd64.tar.gz
+	@# Extracting over an existing Go tree leaves stale files from the old release, so remove it first.
+	curl -LO https://go.dev/dl/go$(GO_VERSION).linux-amd64.tar.gz && rm -rf /usr/local/go && tar -C /usr/local -xvzf go$(GO_VERSION).linux-amd64.tar.gz
