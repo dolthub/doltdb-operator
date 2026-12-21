@@ -4,6 +4,7 @@ metadata:
   name: dolt
   namespace: default
 spec:
+  # Tiltfile.dev overrides this with LOCAL_DEV_DOLTDB_ENGINE_VERSION or DOLTDB_ENGINE_VERSION.
   engineVersion: 2.4.1
   image: dolthub/dolt
   replicas: 2
@@ -16,6 +17,8 @@ spec:
       memory: 4Gi
   storage:
     size: 5Gi
+    # standard-resize allows volume expansion, so storage resizing can be tested locally.
+    storageClassName: standard-resize
   server:
     behavior:
       autoGCBehavior:

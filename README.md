@@ -163,19 +163,19 @@ make tiltci         # Run integration tests
 
 ### Local Tilt Development
 
-Local development requires Go 1.23.x (for `controller-gen` v0.16.1), Docker, kubectl, Kind 0.32 or newer, and Tilt.
+Local development requires Go 1.23 or newer, Docker, kubectl, Kind 0.33 or newer, and Tilt. `controller-gen` v0.16.1 does not compile with Go 1.24 or newer, so `make` builds it with Go 1.23.12, which the `go` command downloads automatically. `kind` must be on `PATH`, because Tilt uses it to load the operator image into the cluster. `make` uses `bin/tilt` when it exists and otherwise `tilt` from `PATH`.
 
 ```sh
 make local-dev-up    # Create/reuse the cluster and start Tilt in this terminal
 ```
 
-Press Ctrl+C in the Tilt terminal to stop Tilt; the cluster and workloads remain. To delete them:
+`Tiltfile.dev` refuses to run unless the current context is `kind-doltdb-local`, so it cannot deploy to another cluster. Press Ctrl+C in the Tilt terminal to stop Tilt; the cluster and workloads remain. To delete them:
 
 ```sh
 make local-dev-down  # Delete the local cluster and its data
 ```
 
-The workflow uses a dedicated `doltdb-local` Kind cluster (Kubernetes 1.36.1) with two nodes:
+The workflow uses a dedicated `doltdb-local` Kind cluster (Kubernetes 1.36.4, the same version as the integration tests) with two nodes:
 
 - One Kubernetes control-plane node.
 - One worker; `make local-dev-up` labels it `node-role.kubernetes.io/worker` after registration. The operator and DoltDB pods (and Istio, when enabled) run on it.
@@ -190,7 +190,7 @@ Istio is disabled by default. To enable it, put `istioctl` on `PATH` and run:
 make local-dev-up ISTIO_ENABLED=true
 ```
 
-This installs the Istio minimal profile and enables automatic sidecar injection for the local operator and DoltDB pods. Choose an `istioctl` version compatible with Kubernetes 1.36.1. The workflow does not set a strict mTLS policy. Disabling Istio later does not uninstall it or remove the injection labels; run `make local-dev-down` to start from a clean cluster.
+This installs the Istio minimal profile and enables automatic sidecar injection for the local operator and DoltDB pods. Choose an `istioctl` version compatible with Kubernetes 1.36.4. The workflow does not set a strict mTLS policy. Disabling Istio later does not uninstall it or remove the injection labels; run `make local-dev-down` to start from a clean cluster.
 
 The operator is built from this checkout by default. Setting `LOCAL_DEV_OPERATOR_IMAGE` skips the local build and produces a Tilt warning. For a custom local image, build it and load it into the cluster first; skip `kind create cluster` if `doltdb-local` already exists:
 
@@ -203,9 +203,9 @@ kind load docker-image "$LOCAL_DEV_OPERATOR_IMAGE" --name doltdb-local
 make local-dev-up
 ```
 
-For a registry image, use a pullable immutable digest such as `registry.example/doltdb-operator@sha256:…`.
+A custom image runs with `imagePullPolicy: IfNotPresent`. Tilt does not restart the operator when you load a new build under the same tag; run `KUBECONFIG=.local/kubeconfig kubectl -n doltdb-operator-system rollout restart deployment/doltdb-operator-controller-manager` after `kind load`. For a registry image, use a pullable immutable digest such as `registry.example/doltdb-operator@sha256:…`.
 
-The local DoltDB manifest sets Dolt engine `2.4.1`. To override it, set `LOCAL_DEV_DOLTDB_ENGINE_VERSION` to a published tag compatible with the existing database data:
+The local DoltDB cluster uses `DOLTDB_ENGINE_VERSION` from the Makefile (currently `2.4.1`), the same engine as the integration tests. To override it for local development only, set `LOCAL_DEV_DOLTDB_ENGINE_VERSION` to a published tag compatible with the existing database data:
 
 ```sh
 make local-dev-up LOCAL_DEV_DOLTDB_ENGINE_VERSION=<tag>
