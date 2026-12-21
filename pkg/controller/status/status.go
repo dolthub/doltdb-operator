@@ -74,7 +74,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, doltdb *doltv1alpha.DoltDB) 
 			return nil
 		}
 
-		if err := r.setUpdatedCondition(ctx, doltdb); err != nil {
+		if err := r.setUpdatedCondition(ctx, doltdb, &sts); err != nil {
 			log.FromContext(ctx).V(1).Info("error setting DoltDB updated condition", "err", err)
 		}
 		conditions.SetReadyWithDoltDB(&doltdb.Status, &sts, doltdb)
@@ -82,12 +82,24 @@ func (r *Reconciler) Reconcile(ctx context.Context, doltdb *doltv1alpha.DoltDB) 
 	})
 }
 
-func (r *Reconciler) setUpdatedCondition(ctx context.Context, doltdb *doltv1alpha.DoltDB) error {
-	stsUpdateRevision, err := stsctrl.GetRevision(ctx, r.Client, doltdb)
-	if err != nil {
-		return err
+func (r *Reconciler) setUpdatedCondition(ctx context.Context, doltdb *doltv1alpha.DoltDB, sts *appsv1.StatefulSet) error {
+	if sts == nil {
+		return nil
 	}
-	if stsUpdateRevision == "" {
+	if sts.Status.ObservedGeneration < sts.Generation {
+		if sts.Status.UpdateRevision != "" {
+			log.FromContext(ctx).V(1).Info(
+				"StatefulSet status.observedGeneration lags behind metadata.generation; marking update pending",
+				"observedGeneration", sts.Status.ObservedGeneration,
+				"generation", sts.Generation,
+			)
+			conditions.SetPendingUpdate(&doltdb.Status)
+		}
+		return nil
+	}
+
+	stsUpdateRevision, ok := stsctrl.CurrentUpdateRevision(sts)
+	if !ok {
 		return nil
 	}
 

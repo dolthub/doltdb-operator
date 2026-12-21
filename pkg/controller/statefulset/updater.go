@@ -58,26 +58,23 @@ func (r *Reconciler) reconcileUpdates(
 	logger := log.FromContext(ctx).WithName("update")
 
 	if sts == nil {
-		var fetchedSts appsv1.StatefulSet
-		if err := r.Get(ctx, doltdbKey, &fetchedSts); err != nil {
-			return ctrl.Result{}, err
+		return ctrl.Result{}, errors.New("StatefulSet must not be nil")
+	}
+
+	stsUpdateRevision, ok := CurrentUpdateRevision(sts)
+	if !ok {
+		if sts.Status.ObservedGeneration < sts.Generation {
+			logger.V(1).Info(
+				"StatefulSet status.observedGeneration lags behind metadata.generation. Requeuing...",
+				"observedGeneration", sts.Status.ObservedGeneration,
+				"generation", sts.Generation,
+			)
+		} else {
+			logger.V(1).Info("StatefulSet status.updateRevision not set. Requeuing...")
 		}
-		sts = &fetchedSts
-	}
-
-	if sts.Status.ObservedGeneration < sts.Generation {
-		logger.V(1).Info(
-			"StatefulSet status.observedGeneration lags behind metadata.generation. Requeuing...",
-			"observedGeneration", sts.Status.ObservedGeneration,
-			"generation", sts.Generation,
-		)
-		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
-	}
-
-	stsUpdateRevision := sts.Status.UpdateRevision
-	if stsUpdateRevision == "" {
-		logger.V(1).Info("StatefulSet status.updateRevision not set. Requeuing...")
-		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+		// Defer update evaluation to a requeue while allowing later DoltDB phases
+		// (PDB, Service, Replication, Labels) to continue running in this reconcile pass.
+		return ctrl.Result{RequeueAfter: 1 * time.Second}, ErrSkipReconciliationPhase
 	}
 
 	var podsByRole podRoleSet

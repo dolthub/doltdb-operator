@@ -317,35 +317,28 @@ func TestReconcileUpdates_ObservedGenerationLag(t *testing.T) {
 		generation         int64
 		observedGeneration int64
 		updateRevision     string
-		passStsDirectly    bool
+		nilSts             bool
 		wantRequeueAfter   time.Duration
+		wantErr            error
+		wantAnyErr         bool
 	}{
 		{
-			name:               "requeues when observedGeneration lags behind generation even with matching pods",
+			name:               "requeues and continues later phases when observedGeneration lags behind generation",
 			updateStrategy:     doltv1alpha.ReplicasFirstPrimaryLastUpdateType,
 			generation:         2,
 			observedGeneration: 1,
 			updateRevision:     "rev-1",
-			passStsDirectly:    true,
 			wantRequeueAfter:   1 * time.Second,
+			wantErr:            ErrSkipReconciliationPhase,
 		},
 		{
-			name:               "requeues when observedGeneration lags behind generation and sts fetched from client",
-			updateStrategy:     doltv1alpha.ReplicasFirstPrimaryLastUpdateType,
-			generation:         3,
-			observedGeneration: 2,
-			updateRevision:     "rev-1",
-			passStsDirectly:    false,
-			wantRequeueAfter:   1 * time.Second,
-		},
-		{
-			name:               "requeues when updateRevision is empty at current generation",
+			name:               "requeues and continues later phases when updateRevision is empty at current generation",
 			updateStrategy:     doltv1alpha.ReplicasFirstPrimaryLastUpdateType,
 			generation:         1,
 			observedGeneration: 1,
 			updateRevision:     "",
-			passStsDirectly:    true,
 			wantRequeueAfter:   1 * time.Second,
+			wantErr:            ErrSkipReconciliationPhase,
 		},
 		{
 			name:               "does not requeue when observedGeneration matches generation and pods are up to date",
@@ -353,7 +346,6 @@ func TestReconcileUpdates_ObservedGenerationLag(t *testing.T) {
 			generation:         2,
 			observedGeneration: 2,
 			updateRevision:     "rev-1",
-			passStsDirectly:    true,
 			wantRequeueAfter:   0,
 		},
 		{
@@ -362,8 +354,13 @@ func TestReconcileUpdates_ObservedGenerationLag(t *testing.T) {
 			generation:         2,
 			observedGeneration: 1,
 			updateRevision:     "rev-1",
-			passStsDirectly:    true,
 			wantRequeueAfter:   0,
+		},
+		{
+			name:           "returns error when StatefulSet is nil",
+			updateStrategy: doltv1alpha.ReplicasFirstPrimaryLastUpdateType,
+			nilSts:         true,
+			wantAnyErr:     true,
 		},
 	}
 
@@ -410,12 +407,19 @@ func TestReconcileUpdates_ObservedGenerationLag(t *testing.T) {
 			r := NewReconciler(fakeClient, nil, nil)
 
 			var passedSts *appsv1.StatefulSet
-			if tt.passStsDirectly {
+			if !tt.nilSts {
 				passedSts = sts
 			}
 
 			result, err := r.reconcileUpdates(context.Background(), doltdb, passedSts)
-			require.NoError(t, err)
+			switch {
+			case tt.wantErr != nil:
+				assert.ErrorIs(t, err, tt.wantErr)
+			case tt.wantAnyErr:
+				require.Error(t, err)
+			default:
+				require.NoError(t, err)
+			}
 			assert.Equal(t, tt.wantRequeueAfter, result.RequeueAfter)
 		})
 	}

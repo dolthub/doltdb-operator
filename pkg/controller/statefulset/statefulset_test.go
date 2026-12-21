@@ -4,6 +4,7 @@ package statefulset
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -13,10 +14,13 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -30,12 +34,32 @@ func newTestScheme(t *testing.T) *runtime.Scheme {
 	return scheme
 }
 
+func drainRecorderEvents(recorder *record.FakeRecorder) []string {
+	var events []string
+	for {
+		select {
+		case evt := <-recorder.Events:
+			events = append(events, evt)
+		default:
+			return events
+		}
+	}
+}
+
 func TestReconcileWithUpdates_OwnerReferenceAdoption(t *testing.T) {
 	doltOwnerRef := metav1.OwnerReference{
 		APIVersion:         "k8s.dolthub.com/v1alpha",
 		Kind:               "DoltDB",
 		Name:               "my-doltdb",
 		UID:                types.UID("dolt-uid"),
+		Controller:         ptr.To(true),
+		BlockOwnerDeletion: ptr.To(true),
+	}
+	staleSameNameControllerRef := metav1.OwnerReference{
+		APIVersion:         "k8s.dolthub.com/v1alpha",
+		Kind:               "DoltDB",
+		Name:               "my-doltdb",
+		UID:                types.UID("old-dolt-uid"),
 		Controller:         ptr.To(true),
 		BlockOwnerDeletion: ptr.To(true),
 	}
@@ -62,60 +86,80 @@ func TestReconcileWithUpdates_OwnerReferenceAdoption(t *testing.T) {
 		BlockOwnerDeletion: ptr.To(true),
 	}
 
+	now := metav1.NewTime(time.Now())
+
 	tests := []struct {
 		name               string
+		deletionTimestamp  *metav1.Time
 		existingOwnerRefs  []metav1.OwnerReference
-		desiredOwnerRefs   []metav1.OwnerReference
 		expectedOwnerRefs  []metav1.OwnerReference
 		expectedController *types.UID
+		wantEventContains  string
+		wantNoEvents       bool
 	}{
 		{
 			name:               "adopts unowned StatefulSet",
 			existingOwnerRefs:  nil,
-			desiredOwnerRefs:   []metav1.OwnerReference{doltOwnerRef},
 			expectedOwnerRefs:  []metav1.OwnerReference{doltOwnerRef},
 			expectedController: ptr.To(doltOwnerRef.UID),
+			wantEventContains:  "StatefulSetAdopted",
 		},
 		{
 			name:               "preserves non-controller ownerReferences when adopting",
 			existingOwnerRefs:  []metav1.OwnerReference{nonControllerOtherRef},
-			desiredOwnerRefs:   []metav1.OwnerReference{doltOwnerRef},
 			expectedOwnerRefs:  []metav1.OwnerReference{nonControllerOtherRef, doltOwnerRef},
 			expectedController: ptr.To(doltOwnerRef.UID),
+			wantEventContains:  "StatefulSetAdopted",
 		},
 		{
-			name:               "upgrades matching non-controller ownerReference in place without duplicating UID",
+			name:               "upgrades matching non-controller ownerReference in place without duplicating",
 			existingOwnerRefs:  []metav1.OwnerReference{nonControllerSameRef, nonControllerOtherRef},
-			desiredOwnerRefs:   []metav1.OwnerReference{doltOwnerRef},
 			expectedOwnerRefs:  []metav1.OwnerReference{doltOwnerRef, nonControllerOtherRef},
 			expectedController: ptr.To(doltOwnerRef.UID),
+			wantEventContains:  "StatefulSetAdopted",
+		},
+		{
+			name:               "replaces stale same-name controller ownerReference UID in place",
+			existingOwnerRefs:  []metav1.OwnerReference{staleSameNameControllerRef},
+			expectedOwnerRefs:  []metav1.OwnerReference{doltOwnerRef},
+			expectedController: ptr.To(doltOwnerRef.UID),
+			wantEventContains:  "StatefulSetAdopted",
 		},
 		{
 			name:               "keeps existing matching controller ownerReference unchanged",
 			existingOwnerRefs:  []metav1.OwnerReference{doltOwnerRef},
-			desiredOwnerRefs:   []metav1.OwnerReference{doltOwnerRef},
 			expectedOwnerRefs:  []metav1.OwnerReference{doltOwnerRef},
 			expectedController: ptr.To(doltOwnerRef.UID),
+			wantNoEvents:       true,
 		},
 		{
-			name:               "does not replace existing different controller ownerReference",
+			name:               "does not replace existing different controller ownerReference and emits warning event",
 			existingOwnerRefs:  []metav1.OwnerReference{differentControllerRef},
-			desiredOwnerRefs:   []metav1.OwnerReference{doltOwnerRef},
 			expectedOwnerRefs:  []metav1.OwnerReference{differentControllerRef},
 			expectedController: ptr.To(differentControllerRef.UID),
+			wantEventContains:  "StatefulSetAlreadyOwned",
 		},
 		{
-			name:               "leaves ownerReferences untouched when desired has no controller ref",
-			existingOwnerRefs:  []metav1.OwnerReference{nonControllerOtherRef},
-			desiredOwnerRefs:   nil,
-			expectedOwnerRefs:  []metav1.OwnerReference{nonControllerOtherRef},
+			name:               "skips adoption while DoltDB is terminating (orphan-cascade delete)",
+			deletionTimestamp:  &now,
+			existingOwnerRefs:  nil,
+			expectedOwnerRefs:  nil,
 			expectedController: nil,
+			wantNoEvents:       true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			scheme := newTestScheme(t)
+			doltdb := &doltv1alpha.DoltDB{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "my-doltdb",
+					Namespace:         "default",
+					UID:               doltOwnerRef.UID,
+					DeletionTimestamp: tt.deletionTimestamp,
+				},
+			}
 			existingSts := &appsv1.StatefulSet{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:            "my-doltdb",
@@ -134,9 +178,8 @@ func TestReconcileWithUpdates_OwnerReferenceAdoption(t *testing.T) {
 
 			desiredSts := &appsv1.StatefulSet{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:            "my-doltdb",
-					Namespace:       "default",
-					OwnerReferences: tt.desiredOwnerRefs,
+					Name:      "my-doltdb",
+					Namespace: "default",
 				},
 				Spec: appsv1.StatefulSetSpec{
 					Replicas: ptr.To(int32(3)),
@@ -155,9 +198,10 @@ func TestReconcileWithUpdates_OwnerReferenceAdoption(t *testing.T) {
 				WithScheme(scheme).
 				WithObjects(existingSts).
 				Build()
-			r := NewReconciler(fakeClient, nil, builder.NewBuilder(scheme))
+			recorder := record.NewFakeRecorder(10)
+			r := NewReconciler(fakeClient, nil, builder.NewBuilder(scheme), WithEventRecorder(recorder))
 
-			err := r.ReconcileWithUpdates(context.Background(), desiredSts)
+			err := r.ReconcileWithUpdates(context.Background(), doltdb, desiredSts)
 			require.NoError(t, err)
 
 			var updated appsv1.StatefulSet
@@ -176,8 +220,185 @@ func TestReconcileWithUpdates_OwnerReferenceAdoption(t *testing.T) {
 			assert.Equal(t, ptr.To(int32(3)), updated.Spec.Replicas)
 			assert.Equal(t, appsv1.OnDeleteStatefulSetStrategyType, updated.Spec.UpdateStrategy.Type)
 			assert.Equal(t, "dolthub/dolt-sql-server:1.41.0", updated.Spec.Template.Spec.Containers[0].Image)
+
+			events := drainRecorderEvents(recorder)
+			if tt.wantNoEvents {
+				assert.Empty(t, events)
+			} else if tt.wantEventContains != "" {
+				require.Len(t, events, 1)
+				assert.Contains(t, events[0], tt.wantEventContains)
+			}
 		})
 	}
+}
+
+// concurrentOwnerClient simulates another actor adding an ownerReference on the server after the
+// controller's cached Get and before its Patch.
+type concurrentOwnerClient struct {
+	client.Client
+	concurrentOwner metav1.OwnerReference
+	mutated         bool
+}
+
+func (c *concurrentOwnerClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if !c.mutated {
+		c.mutated = true
+		var live appsv1.StatefulSet
+		if err := c.Client.Get(ctx, client.ObjectKeyFromObject(obj), &live); err != nil {
+			return err
+		}
+		live.OwnerReferences = append(live.OwnerReferences, c.concurrentOwner)
+		if err := c.Client.Update(ctx, &live); err != nil {
+			return err
+		}
+	}
+	return c.Client.Patch(ctx, obj, patch, opts...)
+}
+
+func TestReconcileWithUpdates_OptimisticLockPreventsOverwritingConcurrentOwnerRef(t *testing.T) {
+	scheme := newTestScheme(t)
+	doltdb := &doltv1alpha.DoltDB{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-doltdb",
+			Namespace: "default",
+			UID:       types.UID("dolt-uid"),
+		},
+	}
+	existingSts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-doltdb",
+			Namespace: "default",
+		},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas: ptr.To(int32(1)),
+		},
+	}
+	desiredSts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-doltdb",
+			Namespace: "default",
+		},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas: ptr.To(int32(3)),
+		},
+	}
+	concurrentOwner := metav1.OwnerReference{
+		APIVersion: "example.com/v1",
+		Kind:       "ConcurrentController",
+		Name:       "concurrent-ctrl",
+		UID:        types.UID("concurrent-uid"),
+		Controller: ptr.To(true),
+	}
+
+	baseClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(existingSts).
+		Build()
+	wrapped := &concurrentOwnerClient{
+		Client:          baseClient,
+		concurrentOwner: concurrentOwner,
+	}
+	recorder := record.NewFakeRecorder(10)
+	r := NewReconciler(wrapped, nil, builder.NewBuilder(scheme), WithEventRecorder(recorder))
+
+	err := r.ReconcileWithUpdates(context.Background(), doltdb, desiredSts)
+	require.Error(t, err)
+	assert.True(t, apierrors.IsConflict(err), "expected optimistic lock conflict, got: %v", err)
+
+	// Concurrently added ownerReference must remain intact on the server.
+	var persisted appsv1.StatefulSet
+	require.NoError(t, baseClient.Get(context.Background(), client.ObjectKeyFromObject(existingSts), &persisted))
+	assert.Equal(t, []metav1.OwnerReference{concurrentOwner}, persisted.OwnerReferences)
+
+	// No adoption event should be emitted when Patch fails.
+	assert.Empty(t, drainRecorderEvents(recorder))
+}
+
+type failingPatchClient struct {
+	client.Client
+	patchErr error
+}
+
+func (c *failingPatchClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	return c.patchErr
+}
+
+func TestReconcileWithUpdates_DoesNotEmitAdoptionEventOnPatchFailure(t *testing.T) {
+	scheme := newTestScheme(t)
+	doltdb := &doltv1alpha.DoltDB{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-doltdb",
+			Namespace: "default",
+			UID:       types.UID("dolt-uid"),
+		},
+	}
+	existingSts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-doltdb",
+			Namespace: "default",
+		},
+	}
+	desiredSts := existingSts.DeepCopy()
+
+	baseClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(existingSts).
+		Build()
+	wrapped := &failingPatchClient{
+		Client:   baseClient,
+		patchErr: apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "statefulsets"}, "my-doltdb", errors.New("denied")),
+	}
+	recorder := record.NewFakeRecorder(10)
+	r := NewReconciler(wrapped, nil, builder.NewBuilder(scheme), WithEventRecorder(recorder))
+
+	err := r.ReconcileWithUpdates(context.Background(), doltdb, desiredSts)
+	require.Error(t, err)
+	assert.Empty(t, drainRecorderEvents(recorder))
+}
+
+func TestReconcile_SkipsTerminatingDoltDB(t *testing.T) {
+	scheme := newTestScheme(t)
+	now := metav1.NewTime(time.Now())
+	doltdb := &doltv1alpha.DoltDB{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "my-doltdb",
+			Namespace:         "default",
+			UID:               types.UID("dolt-uid"),
+			DeletionTimestamp: &now,
+			Finalizers:        []string{"orphan"},
+		},
+		Spec: doltv1alpha.DoltDBSpec{
+			EngineVersion:  "1.41.0",
+			Replicas:       3,
+			UpdateStrategy: doltv1alpha.ReplicasFirstPrimaryLastUpdateType,
+		},
+	}
+	existingSts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-doltdb",
+			Namespace: "default",
+		},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas: ptr.To(int32(1)),
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(doltdb, existingSts).
+		Build()
+	recorder := record.NewFakeRecorder(10)
+	r := NewReconciler(fakeClient, nil, builder.NewBuilder(scheme), WithEventRecorder(recorder))
+
+	result, err := r.Reconcile(context.Background(), doltdb)
+	require.NoError(t, err)
+	assert.True(t, result.IsZero())
+
+	var persisted appsv1.StatefulSet
+	require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(existingSts), &persisted))
+	assert.Empty(t, persisted.OwnerReferences, "terminating DoltDB must not adopt orphaned StatefulSet")
+	assert.Equal(t, ptr.To(int32(1)), persisted.Spec.Replicas)
+	assert.Empty(t, drainRecorderEvents(recorder))
 }
 
 // generationBumpingClient simulates a real Kubernetes API server paired with a lagging informer cache:
@@ -263,14 +484,17 @@ func TestReconcile_AdoptsOrphanAndRequeuesWhenPatchBumpsGenerationWithStaleCache
 		WithScheme(scheme).
 		WithObjects(doltdb, existingSts, pod).
 		Build()
+	var liveSts appsv1.StatefulSet
+	require.NoError(t, baseClient.Get(context.Background(), client.ObjectKeyFromObject(existingSts), &liveSts))
+
 	wrappedClient := &generationBumpingClient{
 		Client:   baseClient,
-		staleSts: existingSts.DeepCopy(),
+		staleSts: liveSts.DeepCopy(),
 	}
 
 	r := NewReconciler(wrappedClient, nil, builder.NewBuilder(scheme))
 	result, err := r.Reconcile(context.Background(), doltdb)
-	require.NoError(t, err)
+	assert.ErrorIs(t, err, ErrSkipReconciliationPhase, "must allow later DoltDB phases to continue running")
 	assert.Equal(t, 1*time.Second, result.RequeueAfter, "must requeue when patched generation outpaces status.observedGeneration")
 
 	var persisted appsv1.StatefulSet

@@ -4,16 +4,19 @@ package statefulset
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 
 	doltv1alpha "github.com/electronicarts/doltdb-operator/api/v1alpha"
 	"github.com/electronicarts/doltdb-operator/pkg/builder"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -24,13 +27,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, doltdb *doltv1alpha.DoltDB) 
 }
 
 // ReconcileWithUpdates ensures that the desired StatefulSet is present in the cluster.
-// If the StatefulSet does not exist, it will be created. If it exists, it will be updated based on the shouldUpdate flag.
-func (r *Reconciler) ReconcileWithUpdates(ctx context.Context, desiredSts *appsv1.StatefulSet) error {
-	_, err := r.reconcileWithUpdates(ctx, desiredSts)
+// If the StatefulSet does not exist, it will be created. If it exists, it will be patched
+// and, if unowned (and doltdb is not being deleted), adopted with doltdb as controller owner.
+func (r *Reconciler) ReconcileWithUpdates(
+	ctx context.Context,
+	doltdb *doltv1alpha.DoltDB,
+	desiredSts *appsv1.StatefulSet,
+) error {
+	_, err := r.reconcileWithUpdates(ctx, doltdb, desiredSts)
 	return err
 }
 
-func (r *Reconciler) reconcileWithUpdates(ctx context.Context, desiredSts *appsv1.StatefulSet) (*appsv1.StatefulSet, error) {
+func (r *Reconciler) reconcileWithUpdates(
+	ctx context.Context,
+	doltdb *doltv1alpha.DoltDB,
+	desiredSts *appsv1.StatefulSet,
+) (*appsv1.StatefulSet, error) {
 	key := client.ObjectKeyFromObject(desiredSts)
 	var existingSts appsv1.StatefulSet
 	if err := r.Get(ctx, key, &existingSts); err != nil {
@@ -44,59 +56,83 @@ func (r *Reconciler) reconcileWithUpdates(ctx context.Context, desiredSts *appsv
 		return desiredSts, nil
 	}
 
-	// NOTE: should we implement logic to only patch depending on UpdateStrategy?
-	patch := client.MergeFrom(existingSts.DeepCopy())
+	// Use optimistic locking so patching metadata.ownerReferences cannot silently overwrite
+	// owner references added concurrently after the cached Get.
+	patch := client.MergeFromWithOptions(existingSts.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	existingSts.Spec.Template = desiredSts.Spec.Template
 	existingSts.Spec.UpdateStrategy = desiredSts.Spec.UpdateStrategy
 	existingSts.Spec.Replicas = desiredSts.Spec.Replicas
-	adoptControllerReference(ctx, &existingSts, desiredSts)
+
+	adopted, err := r.ensureControllerReference(ctx, doltdb, &existingSts)
+	if err != nil {
+		return nil, err
+	}
+
 	if err := r.Patch(ctx, &existingSts, patch); err != nil {
 		return nil, err
 	}
+
+	if adopted {
+		log.FromContext(ctx).Info(
+			"Adopted StatefulSet by setting controller ownerReference",
+			"statefulset", existingSts.Name,
+			"owner", doltdb.Name,
+		)
+		if r.recorder != nil {
+			r.recorder.Eventf(
+				doltdb,
+				corev1.EventTypeNormal,
+				"StatefulSetAdopted",
+				"Adopted StatefulSet %q by setting controller ownerReference",
+				existingSts.Name,
+			)
+		}
+	}
+
 	return &existingSts, nil
 }
 
-// adoptControllerReference attaches the controller ownerReference from desiredSts to existingSts
-// when existingSts has no controller ownerReference. Existing non-controller ownerReferences are
-// preserved (with a matching UID upgraded in place), and an existing controller ownerReference is
-// never replaced.
-func adoptControllerReference(ctx context.Context, existingSts, desiredSts *appsv1.StatefulSet) {
-	desiredController := metav1.GetControllerOf(desiredSts)
-	if desiredController == nil {
-		return
+// ensureControllerReference sets doltdb as the controller ownerReference on existingSts when
+// doltdb is active (not being deleted). It delegates to controllerutil.SetControllerReference so
+// matching is consistent with StatefulSet creation and an existing different controller is never
+// replaced. It returns true if existingSts.OwnerReferences was modified.
+func (r *Reconciler) ensureControllerReference(
+	ctx context.Context,
+	doltdb *doltv1alpha.DoltDB,
+	existingSts *appsv1.StatefulSet,
+) (bool, error) {
+	if doltdb == nil || !doltdb.DeletionTimestamp.IsZero() {
+		return false, nil
 	}
-	if existingController := metav1.GetControllerOf(existingSts); existingController != nil {
-		if existingController.UID != desiredController.UID {
-			log.FromContext(ctx).Info(
+
+	before := slices.Clone(existingSts.OwnerReferences)
+	if err := controllerutil.SetControllerReference(doltdb, existingSts, r.Scheme()); err != nil {
+		var alreadyOwned *controllerutil.AlreadyOwnedError
+		if errors.As(err, &alreadyOwned) {
+			log.FromContext(ctx).V(1).Info(
 				"StatefulSet already has a different controller ownerReference; skipping adoption",
 				"statefulset", existingSts.Name,
-				"existingOwner", existingController.Name,
-				"existingOwnerKind", existingController.Kind,
-				"desiredOwner", desiredController.Name,
+				"existingOwner", alreadyOwned.Owner.Name,
+				"existingOwnerKind", alreadyOwned.Owner.Kind,
+				"desiredOwner", doltdb.Name,
 			)
+			if r.recorder != nil {
+				r.recorder.Eventf(
+					doltdb,
+					corev1.EventTypeWarning,
+					"StatefulSetAlreadyOwned",
+					"StatefulSet %q is already controlled by %s %q; skipping ownership adoption",
+					existingSts.Name,
+					alreadyOwned.Owner.Kind,
+					alreadyOwned.Owner.Name,
+				)
+			}
+			return false, nil
 		}
-		return
+		return false, fmt.Errorf("error setting controller reference on StatefulSet: %w", err)
 	}
 
-	adoptedRef := *desiredController.DeepCopy()
-	for i, ref := range existingSts.OwnerReferences {
-		if ref.UID == adoptedRef.UID {
-			existingSts.OwnerReferences[i] = adoptedRef
-			log.FromContext(ctx).Info(
-				"Upgraded existing ownerReference to controller ownerReference on StatefulSet",
-				"statefulset", existingSts.Name,
-				"owner", adoptedRef.Name,
-			)
-			return
-		}
-	}
-
-	existingSts.OwnerReferences = append(existingSts.OwnerReferences, adoptedRef)
-	log.FromContext(ctx).Info(
-		"Adopted orphaned StatefulSet by setting controller ownerReference",
-		"statefulset", existingSts.Name,
-		"owner", adoptedRef.Name,
-	)
+	return !equality.Semantic.DeepEqual(before, existingSts.OwnerReferences), nil
 }
 
 // getConfigMapHash fetches the ConfigMap for the DoltDB and computes its content hash.
@@ -115,6 +151,13 @@ func (r *Reconciler) getConfigMapHash(ctx context.Context, doltdb *doltv1alpha.D
 }
 
 func (r *Reconciler) reconcileStatefulSet(ctx context.Context, doltdb *doltv1alpha.DoltDB) (ctrl.Result, error) {
+	// Skip StatefulSet reconciliation while DoltDB is terminating (for example during
+	// `kubectl delete --cascade=orphan`, where GC strips ownerReferences while DoltDB
+	// still holds the orphan finalizer).
+	if !doltdb.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
 	key := client.ObjectKeyFromObject(doltdb)
 
 	// Get the ConfigMap hash to include in pod template annotations
@@ -128,8 +171,11 @@ func (r *Reconciler) reconcileStatefulSet(ctx context.Context, doltdb *doltv1alp
 		return ctrl.Result{}, fmt.Errorf("error building StatefulSet: %w", err)
 	}
 
-	sts, err := r.reconcileWithUpdates(ctx, desiredSts)
+	sts, err := r.reconcileWithUpdates(ctx, doltdb, desiredSts)
 	if err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{Requeue: true}, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("error reconciling StatefulSet: %w", err)
 	}
 

@@ -207,6 +207,7 @@ func main() {
 	client := mgr.GetClient()
 	scheme := mgr.GetScheme()
 	replRecorder := mgr.GetEventRecorderFor("replication")
+	stsRecorder := mgr.GetEventRecorderFor("statefulset")
 
 	conditionReady := conditions.NewReady()
 	builder := builder.NewBuilder(scheme)
@@ -217,7 +218,7 @@ func main() {
 	configMapReconciler := configmap.NewReconciler(client, builder)
 	volumeSnapshotReconciler := volumesnapshot.NewReconciler(client, builder)
 	serviceReconciler := service.NewReconciler(client)
-	statefulSetReconciler := statefulset.NewReconciler(client, refResolver, builder)
+	statefulSetReconciler := statefulset.NewReconciler(client, refResolver, builder, statefulset.WithEventRecorder(stsRecorder))
 	statusReconciler := status.NewReconciler(client, refResolver)
 	storageReconciler := storage.NewReconciler(client, statefulSetReconciler)
 	replConfig := replication.NewReplicationConfig(client, builder)

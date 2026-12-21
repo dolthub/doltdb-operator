@@ -161,15 +161,25 @@ func (r *DoltDBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			Reconcile: r.reconcilePodLabels,
 		},
 	}
+	return r.runPhases(ctx, &doltdb, phases)
+}
+
+func (r *DoltDBReconciler) runPhases(
+	ctx context.Context,
+	doltdb *doltv1alpha.DoltDB,
+	phases []reconcilePhaseDoltDB,
+) (ctrl.Result, error) {
+	var requeueResult ctrl.Result
 	for _, p := range phases {
-		result, err := p.Reconcile(ctx, &doltdb)
+		result, err := p.Reconcile(ctx, doltdb)
 		if err != nil {
 			if shouldSkipPhase(err) {
+				requeueResult = mergeRequeueResult(requeueResult, result)
 				continue
 			}
 
 			msg := fmt.Sprintf("Error reconciling %s: %v", p.Name, err)
-			patchErr := status.PatchStatus(ctx, r.Client, &doltdb, func(s *doltv1alpha.DoltDBStatus) error {
+			patchErr := status.PatchStatus(ctx, r.Client, doltdb, func(s *doltv1alpha.DoltDBStatus) error {
 				patcher := r.ConditionReady.PatcherFailed(msg)
 				patcher(s)
 				return nil
@@ -183,10 +193,27 @@ func (r *DoltDBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			}
 		}
 		if !result.IsZero() {
-			return result, err
+			return mergeRequeueResult(requeueResult, result), nil
 		}
 	}
-	return ctrl.Result{}, nil
+	return requeueResult, nil
+}
+
+// mergeRequeueResult combines two controller Results, preserving the sooner requeue.
+func mergeRequeueResult(a, b ctrl.Result) ctrl.Result {
+	if a.IsZero() {
+		return b
+	}
+	if b.IsZero() {
+		return a
+	}
+	if a.RequeueAfter == 0 || b.RequeueAfter == 0 {
+		return ctrl.Result{Requeue: true}
+	}
+	if a.RequeueAfter <= b.RequeueAfter {
+		return a
+	}
+	return b
 }
 
 // SetupWithManager sets up the controller with the Manager.
