@@ -1,0 +1,64 @@
+# Dependabot checks for dependency updates once a month and opens one grouped pull request per ecosystem,
+# assigned to the repository owner. Security updates, when enabled in the repository settings, are grouped
+# the same way.
+# Docs: https://docs.github.com/code-security/dependabot/working-with-dependabot/dependabot-options-reference
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: monthly
+    assignees:
+      - coffeegoddd
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      go-dependencies:
+        applies-to: version-updates
+        patterns:
+          - "*"
+      go-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  # Base images in Dockerfile and Dockerfile.dev.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    assignees:
+      - coffeegoddd
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      docker-images:
+        applies-to: version-updates
+        patterns:
+          - "*"
+      docker-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  # Actions in .github/workflows. Dependabot keeps the SHA pins and their version comments in sync.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    assignees:
+      - coffeegoddd
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      github-actions:
+        applies-to: version-updates
+        patterns:
+          - "*"
+      github-actions-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
