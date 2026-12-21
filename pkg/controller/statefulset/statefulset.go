@@ -11,8 +11,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // Reconcile ensures that the desired StatefulSet is present in the cluster.
@@ -24,17 +26,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, doltdb *doltv1alpha.DoltDB) 
 // ReconcileWithUpdates ensures that the desired StatefulSet is present in the cluster.
 // If the StatefulSet does not exist, it will be created. If it exists, it will be updated based on the shouldUpdate flag.
 func (r *Reconciler) ReconcileWithUpdates(ctx context.Context, desiredSts *appsv1.StatefulSet) error {
+	_, err := r.reconcileWithUpdates(ctx, desiredSts)
+	return err
+}
+
+func (r *Reconciler) reconcileWithUpdates(ctx context.Context, desiredSts *appsv1.StatefulSet) (*appsv1.StatefulSet, error) {
 	key := client.ObjectKeyFromObject(desiredSts)
 	var existingSts appsv1.StatefulSet
 	if err := r.Get(ctx, key, &existingSts); err != nil {
 		if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("error getting StatefulSet: %v", err)
+			return nil, fmt.Errorf("error getting StatefulSet: %w", err)
 		}
 
 		if err := r.Create(ctx, desiredSts); err != nil {
-			return fmt.Errorf("error creating StatefulSet: %v", err)
+			return nil, fmt.Errorf("error creating StatefulSet: %w", err)
 		}
-		return nil
+		return desiredSts, nil
 	}
 
 	// NOTE: should we implement logic to only patch depending on UpdateStrategy?
@@ -42,7 +49,54 @@ func (r *Reconciler) ReconcileWithUpdates(ctx context.Context, desiredSts *appsv
 	existingSts.Spec.Template = desiredSts.Spec.Template
 	existingSts.Spec.UpdateStrategy = desiredSts.Spec.UpdateStrategy
 	existingSts.Spec.Replicas = desiredSts.Spec.Replicas
-	return r.Patch(ctx, &existingSts, patch)
+	adoptControllerReference(ctx, &existingSts, desiredSts)
+	if err := r.Patch(ctx, &existingSts, patch); err != nil {
+		return nil, err
+	}
+	return &existingSts, nil
+}
+
+// adoptControllerReference attaches the controller ownerReference from desiredSts to existingSts
+// when existingSts has no controller ownerReference. Existing non-controller ownerReferences are
+// preserved (with a matching UID upgraded in place), and an existing controller ownerReference is
+// never replaced.
+func adoptControllerReference(ctx context.Context, existingSts, desiredSts *appsv1.StatefulSet) {
+	desiredController := metav1.GetControllerOf(desiredSts)
+	if desiredController == nil {
+		return
+	}
+	if existingController := metav1.GetControllerOf(existingSts); existingController != nil {
+		if existingController.UID != desiredController.UID {
+			log.FromContext(ctx).Info(
+				"StatefulSet already has a different controller ownerReference; skipping adoption",
+				"statefulset", existingSts.Name,
+				"existingOwner", existingController.Name,
+				"existingOwnerKind", existingController.Kind,
+				"desiredOwner", desiredController.Name,
+			)
+		}
+		return
+	}
+
+	adoptedRef := *desiredController.DeepCopy()
+	for i, ref := range existingSts.OwnerReferences {
+		if ref.UID == adoptedRef.UID {
+			existingSts.OwnerReferences[i] = adoptedRef
+			log.FromContext(ctx).Info(
+				"Upgraded existing ownerReference to controller ownerReference on StatefulSet",
+				"statefulset", existingSts.Name,
+				"owner", adoptedRef.Name,
+			)
+			return
+		}
+	}
+
+	existingSts.OwnerReferences = append(existingSts.OwnerReferences, adoptedRef)
+	log.FromContext(ctx).Info(
+		"Adopted orphaned StatefulSet by setting controller ownerReference",
+		"statefulset", existingSts.Name,
+		"owner", adoptedRef.Name,
+	)
 }
 
 // getConfigMapHash fetches the ConfigMap for the DoltDB and computes its content hash.
@@ -55,7 +109,7 @@ func (r *Reconciler) getConfigMapHash(ctx context.Context, doltdb *doltv1alpha.D
 			// ConfigMap not yet created, return empty hash
 			return "", nil
 		}
-		return "", fmt.Errorf("error getting ConfigMap: %v", err)
+		return "", fmt.Errorf("error getting ConfigMap: %w", err)
 	}
 	return builder.HashConfigMapData(configMap.Data), nil
 }
@@ -71,14 +125,15 @@ func (r *Reconciler) reconcileStatefulSet(ctx context.Context, doltdb *doltv1alp
 
 	desiredSts, err := r.builder.BuildDoltStatefulSet(key, doltdb, configMapHash)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("error building StatefulSet: %v", err)
+		return ctrl.Result{}, fmt.Errorf("error building StatefulSet: %w", err)
 	}
 
-	if err := r.ReconcileWithUpdates(ctx, desiredSts); err != nil {
-		return ctrl.Result{}, fmt.Errorf("error reconciling StatefulSet: %v", err)
+	sts, err := r.reconcileWithUpdates(ctx, desiredSts)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("error reconciling StatefulSet: %w", err)
 	}
 
-	if result, err := r.reconcileUpdates(ctx, doltdb); !result.IsZero() || err != nil {
+	if result, err := r.reconcileUpdates(ctx, doltdb, sts); !result.IsZero() || err != nil {
 		return result, err
 	}
 	return ctrl.Result{}, nil

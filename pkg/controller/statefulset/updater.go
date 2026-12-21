@@ -46,17 +46,35 @@ func shouldReconcileUpdates(doltdb *doltv1alpha.DoltDB) bool {
 		doltdb.Spec.UpdateStrategy == doltv1alpha.ReplicasFirstPrimaryLastUpdateType
 }
 
-func (r *Reconciler) reconcileUpdates(ctx context.Context, doltdb *doltv1alpha.DoltDB) (ctrl.Result, error) {
+func (r *Reconciler) reconcileUpdates(
+	ctx context.Context,
+	doltdb *doltv1alpha.DoltDB,
+	sts *appsv1.StatefulSet,
+) (ctrl.Result, error) {
 	if !shouldReconcileUpdates(doltdb) {
 		return ctrl.Result{}, nil
 	}
 	doltdbKey := client.ObjectKeyFromObject(doltdb)
 	logger := log.FromContext(ctx).WithName("update")
 
-	stsUpdateRevision, err := GetRevision(ctx, r.Client, doltdb)
-	if err != nil {
-		return ctrl.Result{}, err
+	if sts == nil {
+		var fetchedSts appsv1.StatefulSet
+		if err := r.Get(ctx, doltdbKey, &fetchedSts); err != nil {
+			return ctrl.Result{}, err
+		}
+		sts = &fetchedSts
 	}
+
+	if sts.Status.ObservedGeneration < sts.Generation {
+		logger.V(1).Info(
+			"StatefulSet status.observedGeneration lags behind metadata.generation. Requeuing...",
+			"observedGeneration", sts.Status.ObservedGeneration,
+			"generation", sts.Generation,
+		)
+		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+	}
+
+	stsUpdateRevision := sts.Status.UpdateRevision
 	if stsUpdateRevision == "" {
 		logger.V(1).Info("StatefulSet status.updateRevision not set. Requeuing...")
 		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
