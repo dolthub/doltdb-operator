@@ -44,7 +44,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, desiredSvc *corev1.Service) 
 
 	patch := client.MergeFrom(existingSvc.DeepCopy())
 	updateServicePorts(&existingSvc, desiredSvc)
-	existingSvc.Spec.AllocateLoadBalancerNodePorts = desiredSvc.Spec.AllocateLoadBalancerNodePorts
+	updateAllocateLoadBalancerNodePorts(&existingSvc, desiredSvc)
 	existingSvc.Spec.Selector = desiredSvc.Spec.Selector
 	existingSvc.Spec.Type = desiredSvc.Spec.Type
 
@@ -111,5 +111,26 @@ func servicePortKey(port corev1.ServicePort) portKey {
 	return portKey{
 		port:     port.Port,
 		protocol: proto,
+	}
+}
+
+// updateAllocateLoadBalancerNodePorts clears the setting for non-LoadBalancer Services, copies an explicitly
+// configured value for LoadBalancer Services, and preserves the existing value when the desired value is nil.
+func updateAllocateLoadBalancerNodePorts(existingSvc, desiredSvc *corev1.Service) {
+	if existingSvc == nil || desiredSvc == nil {
+		return
+	}
+
+	if desiredSvc.Spec.Type != corev1.ServiceTypeLoadBalancer {
+		// Clear the allocation setting when the desired service is not a LoadBalancer.
+		// Allocation setting is only relevant for LoadBalancer services.
+		existingSvc.Spec.AllocateLoadBalancerNodePorts = nil
+		return
+	}
+
+	// Update the allocation setting only if the desired service explicitly sets it and is not nil.
+	if desiredSvc.Spec.AllocateLoadBalancerNodePorts != nil {
+		value := *desiredSvc.Spec.AllocateLoadBalancerNodePorts
+		existingSvc.Spec.AllocateLoadBalancerNodePorts = &value
 	}
 }
