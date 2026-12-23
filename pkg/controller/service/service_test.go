@@ -3,14 +3,202 @@
 package service
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+func TestReconcileAllocateLoadBalancerNodePorts(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	tests := []struct {
+		name               string
+		existingType       corev1.ServiceType
+		desiredType        corev1.ServiceType
+		existingAllocation *bool
+		desiredAllocation  *bool
+		expectedAllocation *bool
+	}{
+		{
+			name:               "clears allocation setting when desired service is not a LoadBalancer",
+			existingType:       corev1.ServiceTypeLoadBalancer,
+			desiredType:        corev1.ServiceTypeClusterIP,
+			existingAllocation: ptr.To(true),
+			desiredAllocation:  ptr.To(true),
+		},
+		{
+			name:               "copies explicit true for a LoadBalancer",
+			existingType:       corev1.ServiceTypeLoadBalancer,
+			desiredType:        corev1.ServiceTypeLoadBalancer,
+			existingAllocation: ptr.To(false),
+			desiredAllocation:  ptr.To(true),
+			expectedAllocation: ptr.To(true),
+		},
+		{
+			name:               "copies explicit false for a LoadBalancer",
+			existingType:       corev1.ServiceTypeLoadBalancer,
+			desiredType:        corev1.ServiceTypeLoadBalancer,
+			existingAllocation: ptr.To(true),
+			desiredAllocation:  ptr.To(false),
+			expectedAllocation: ptr.To(false),
+		},
+		{
+			name:               "preserves existing allocation when LoadBalancer desired value is nil",
+			existingType:       corev1.ServiceTypeLoadBalancer,
+			desiredType:        corev1.ServiceTypeLoadBalancer,
+			existingAllocation: ptr.To(true),
+			expectedAllocation: ptr.To(true),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			existingSvc := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-service",
+					Namespace: "default",
+				},
+				Spec: corev1.ServiceSpec{
+					Type:                          tt.existingType,
+					AllocateLoadBalancerNodePorts: tt.existingAllocation,
+				},
+			}
+
+			kubeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(existingSvc).
+				Build()
+
+			reconciler := NewReconciler(kubeClient)
+
+			desiredSvc := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      existingSvc.Name,
+					Namespace: existingSvc.Namespace,
+				},
+				Spec: corev1.ServiceSpec{
+					Type:                          tt.desiredType,
+					AllocateLoadBalancerNodePorts: tt.desiredAllocation,
+				},
+			}
+
+			require.NoError(t, reconciler.Reconcile(context.Background(), desiredSvc))
+
+			var reconciledSvc corev1.Service
+			require.NoError(t, kubeClient.Get(
+				context.Background(),
+				client.ObjectKeyFromObject(existingSvc),
+				&reconciledSvc,
+			))
+
+			assert.Equal(t, tt.expectedAllocation, reconciledSvc.Spec.AllocateLoadBalancerNodePorts)
+		})
+	}
+}
+
+func TestReconcileCreatesService(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	reconciler := NewReconciler(kubeClient)
+	desiredSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-service",
+			Namespace: "default",
+		},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeNodePort,
+			Ports: []corev1.ServicePort{
+				{Port: 80, NodePort: 30080},
+			},
+			Selector: map[string]string{"app": "doltdb"},
+		},
+	}
+
+	require.NoError(t, reconciler.Reconcile(context.Background(), desiredSvc))
+
+	var createdSvc corev1.Service
+	require.NoError(t, kubeClient.Get(
+		context.Background(),
+		client.ObjectKeyFromObject(desiredSvc),
+		&createdSvc,
+	))
+
+	assert.Equal(t, desiredSvc.Spec.Type, createdSvc.Spec.Type)
+	assert.Equal(t, desiredSvc.Spec.Ports, createdSvc.Spec.Ports)
+	assert.Equal(t, desiredSvc.Spec.Selector, createdSvc.Spec.Selector)
+}
+
+func TestReconcilePatchesManagedFieldsAndPreservesClusterIP(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	existingSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-service",
+			Namespace: "default",
+			Labels: map[string]string{
+				"keep":   "existing",
+				"update": "old",
+			},
+			Annotations: map[string]string{
+				"keep":   "existing",
+				"update": "old",
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			Type:      corev1.ServiceTypeClusterIP,
+			ClusterIP: "10.96.0.10",
+			Selector:  map[string]string{"app": "old"},
+		},
+	}
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existingSvc).Build()
+	reconciler := NewReconciler(kubeClient)
+	desiredSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      existingSvc.Name,
+			Namespace: existingSvc.Namespace,
+			Labels: map[string]string{
+				"add":    "desired",
+				"update": "new",
+			},
+			Annotations: map[string]string{
+				"add":    "desired",
+				"update": "new",
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			Type:     corev1.ServiceTypeNodePort,
+			Selector: map[string]string{"app": "new"},
+		},
+	}
+
+	require.NoError(t, reconciler.Reconcile(context.Background(), desiredSvc))
+
+	var reconciledSvc corev1.Service
+	require.NoError(t, kubeClient.Get(
+		context.Background(),
+		client.ObjectKeyFromObject(existingSvc),
+		&reconciledSvc,
+	))
+
+	assert.Equal(t, corev1.ServiceTypeNodePort, reconciledSvc.Spec.Type)
+	assert.Equal(t, map[string]string{"app": "new"}, reconciledSvc.Spec.Selector)
+	assert.Equal(t, "10.96.0.10", reconciledSvc.Spec.ClusterIP)
+	assert.Equal(t, map[string]string{"keep": "existing", "update": "new", "add": "desired"}, reconciledSvc.Labels)
+	assert.Equal(t, map[string]string{"keep": "existing", "update": "new", "add": "desired"}, reconciledSvc.Annotations)
+}
 
 func TestUpdateServicePortsDoesNotPatchDefaultedPorts(t *testing.T) {
 	tests := []struct {
