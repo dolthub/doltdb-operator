@@ -8,6 +8,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -16,6 +17,7 @@ type portKey struct {
 	port     int32
 	protocol corev1.Protocol
 }
+
 type Reconciler struct {
 	client.Client
 }
@@ -83,6 +85,12 @@ func updateServicePorts(existingSvc, desiredSvc *corev1.Service) {
 
 	updatedPorts := make([]corev1.ServicePort, 0, len(desiredSvc.Spec.Ports))
 	for _, desiredPort := range desiredSvc.Spec.Ports {
+		if desiredPort.Protocol == "" {
+			desiredPort.Protocol = corev1.ProtocolTCP
+		}
+		if desiredPort.TargetPort.IntVal == 0 && desiredPort.TargetPort.StrVal == "" {
+			desiredPort.TargetPort = intstr.FromInt32(desiredPort.Port)
+		}
 		nodePort, portExists := existingPorts[servicePortKey(desiredPort)]
 
 		if !isNodePortSupported {
