@@ -8,8 +8,15 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+// portKey is used to uniquely identify a Service port by its port number and protocol.
+type portKey struct {
+	port     int32
+	protocol corev1.Protocol
+}
 
 type Reconciler struct {
 	client.Client
@@ -22,8 +29,8 @@ func NewReconciler(client client.Client) *Reconciler {
 	}
 }
 
-// Reconcile ensures that the desired state of the Service is reflected in the cluster.
-// If the Service does not exist, it creates it. If it exists, it updates it to match the desired state.
+// Reconcile creates the Service if it does not exist. Otherwise, it patches the fields managed by this
+// reconciler using the desired Service, preserving cluster-assigned NodePorts where appropriate.
 func (r *Reconciler) Reconcile(ctx context.Context, desiredSvc *corev1.Service) error {
 	key := client.ObjectKeyFromObject(desiredSvc)
 	var existingSvc corev1.Service
@@ -59,33 +66,58 @@ func (r *Reconciler) Reconcile(ctx context.Context, desiredSvc *corev1.Service) 
 	return r.Patch(ctx, &existingSvc, patch)
 }
 
-// updateServicePorts updates the ports of an existing service based on desired service ports.
-// If the existing service has no ports, it assigns the desired service's ports to it.
-// If the existing service has ports, it compares them with the desired service ports and performs necessary updates.
+// updateServicePorts replaces the existing Service ports with the desired ports. For NodePort and
+// LoadBalancer Services, it preserves an existing NodePort for a matching port when the desired port
+// does not specify one. For other Service types, it clears NodePort values.
 func updateServicePorts(existingSvc, desiredSvc *corev1.Service) {
 	if existingSvc == nil || desiredSvc == nil {
 		return
 	}
 
-	if len(existingSvc.Spec.Ports) == 0 {
-		existingSvc.Spec.Ports = desiredSvc.Spec.Ports
-		return
-	}
-
-	existingPorts := make(map[int32]bool)
+	existingPorts := make(map[portKey]int32, len(existingSvc.Spec.Ports))
 	for _, port := range existingSvc.Spec.Ports {
-		existingPorts[port.Port] = true
+		existingPorts[servicePortKey(port)] = port.NodePort
 	}
 
+	// NodePort is only valid when the Service type supports it.
+	isNodePortSupported := desiredSvc.Spec.Type == corev1.ServiceTypeNodePort ||
+		desiredSvc.Spec.Type == corev1.ServiceTypeLoadBalancer
+
+	updatedPorts := make([]corev1.ServicePort, 0, len(desiredSvc.Spec.Ports))
 	for _, desiredPort := range desiredSvc.Spec.Ports {
-		if !existingPorts[desiredPort.Port] {
-			existingSvc.Spec.Ports = append(existingSvc.Spec.Ports, desiredPort)
+		if desiredPort.Protocol == "" {
+			desiredPort.Protocol = corev1.ProtocolTCP
 		}
+		if desiredPort.TargetPort.IntVal == 0 && desiredPort.TargetPort.StrVal == "" {
+			desiredPort.TargetPort = intstr.FromInt32(desiredPort.Port)
+		}
+		nodePort, portExists := existingPorts[servicePortKey(desiredPort)]
+
+		if !isNodePortSupported {
+			// Reset NodePort to 0 when the Service type does not support it to avoid Kubernetes validation errors.
+			desiredPort.NodePort = 0
+		} else if desiredPort.NodePort == 0 && portExists {
+			// Preserve the existing auto-assigned NodePort when desiredPort does not specify one.
+			desiredPort.NodePort = nodePort
+		}
+		// Otherwise, use the NodePort from desiredPort as-is.
+		updatedPorts = append(updatedPorts, desiredPort)
 	}
 
-	if desiredSvc.Spec.Type != corev1.ServiceTypeNodePort && desiredSvc.Spec.Type != corev1.ServiceTypeLoadBalancer {
-		for i := range existingSvc.Spec.Ports {
-			existingSvc.Spec.Ports[i].NodePort = 0
-		}
+	existingSvc.Spec.Ports = updatedPorts
+}
+
+func servicePortKey(port corev1.ServicePort) portKey {
+	proto := port.Protocol
+
+	// Ensure the protocol is set to TCP if not specified.
+	// see: https://kubernetes.io/docs/reference/kubernetes-api/core/service-v1/
+	if proto == "" {
+		proto = corev1.ProtocolTCP
+	}
+
+	return portKey{
+		port:     port.Port,
+		protocol: proto,
 	}
 }
