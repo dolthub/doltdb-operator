@@ -17,6 +17,7 @@ import (
 	stsobj "github.com/electronicarts/doltdb-operator/pkg/statefulset"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	klabels "k8s.io/apimachinery/pkg/labels"
@@ -71,6 +72,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, doltdb *doltv1alpha.DoltDB) 
 	}
 	sizeCmp := desiredSize.Cmp(*existingSize)
 	if sizeCmp == 0 {
+		if doltdb.IsResizingStorage() {
+			return r.waitForStorageResize(ctx, doltdb)
+		}
 		return ctrl.Result{}, nil
 	}
 	if sizeCmp < 0 {
@@ -87,8 +91,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, doltdb *doltv1alpha.DoltDB) 
 	if result, err := r.resizeInUsePVCs(ctx, doltdb, *desiredSize); !result.IsZero() || err != nil {
 		return result, err
 	}
-	if result, err := r.resizeStatefulSet(ctx, doltdb, &existingSts); !result.IsZero() || err != nil {
-		return result, err
+	if err := r.deleteStatefulSetOrphan(ctx, &existingSts); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	if err := patch.PatchStatus(ctx, r.Client, doltdb, func(status *doltv1alpha.DoltDBStatus) error {
@@ -121,17 +125,46 @@ func (r *Reconciler) resizeInUsePVCs(ctx context.Context, doltdb *doltv1alpha.Do
 	return ctrl.Result{}, nil
 }
 
-func (r *Reconciler) resizeStatefulSet(ctx context.Context, doltdb *doltv1alpha.DoltDB,
-	sts *appsv1.StatefulSet) (ctrl.Result, error) {
-	if err := r.Delete(ctx, sts, &client.DeleteOptions{PropagationPolicy: ptr.To(metav1.DeletePropagationOrphan)}); err != nil {
-		return ctrl.Result{}, fmt.Errorf("error deleting StatefulSet: %v", err)
+func (r *Reconciler) deleteStatefulSetOrphan(ctx context.Context, sts *appsv1.StatefulSet) error {
+	if !sts.DeletionTimestamp.IsZero() {
+		return nil
 	}
-	return r.statefulsetReconciler.Reconcile(ctx, doltdb)
+	if err := r.Delete(ctx, sts, &client.DeleteOptions{PropagationPolicy: ptr.To(metav1.DeletePropagationOrphan)}); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("error deleting StatefulSet: %w", err)
+	}
+	return nil
 }
 
 func (r *Reconciler) waitForStorageResize(ctx context.Context, doltdb *doltv1alpha.DoltDB) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	logger.V(1).Info("Waiting for storage resize")
+
+	key := client.ObjectKeyFromObject(doltdb)
+	var sts appsv1.StatefulSet
+	if err := r.Get(ctx, key, &sts); err != nil {
+		if apierrors.IsNotFound(err) {
+			logger.V(1).Info("Recreating StatefulSet for storage resize")
+			if result, err := r.statefulsetReconciler.Reconcile(ctx, doltdb); !result.IsZero() || err != nil {
+				return result, err
+			}
+			return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if !sts.DeletionTimestamp.IsZero() {
+		logger.V(1).Info("Waiting for old StatefulSet to be deleted")
+		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+	}
+	if desiredSize := doltdb.Spec.Storage.Size; desiredSize != nil {
+		existingSize := stsobj.GetStorageSize(&sts, builder.DoltDataVolume)
+		if existingSize == nil || existingSize.Cmp(*desiredSize) < 0 {
+			logger.V(1).Info("Waiting for StatefulSet with resized storage")
+			return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+		}
+	}
 
 	if ptr.Deref(doltdb.Spec.Storage.ResizeInUseVolumes, true) && ptr.Deref(doltdb.Spec.Storage.WaitForVolumeResize, true) {
 		pvcs, err := r.getStoragePVCs(ctx, doltdb)
@@ -146,11 +179,6 @@ func (r *Reconciler) waitForStorageResize(ctx context.Context, doltdb *doltv1alp
 		}
 	}
 
-	key := client.ObjectKeyFromObject(doltdb)
-	var sts appsv1.StatefulSet
-	if err := r.Get(ctx, key, &sts); err != nil {
-		return ctrl.Result{}, err
-	}
 	if sts.Status.ReadyReplicas != doltdb.Spec.Replicas {
 		logger.V(1).Info(
 			"Waiting for StatefulSet ready",
