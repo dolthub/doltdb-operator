@@ -24,8 +24,11 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+const requeueInterval = 1 * time.Second
 
 type Reconciler struct {
 	client.Client
@@ -48,11 +51,16 @@ func shouldReconcileStorage(doltdb *doltv1alpha.DoltDB) bool {
 	return true
 }
 
+// Reconcile grows the storage of a DoltDB. Since volumeClaimTemplates are immutable, a resize patches the in-use PVCs,
+// orphan-deletes the StatefulSet (leaving its pods running) and recreates it with the new size.
+//
+// Once a resize has started (StorageResized=False), it is driven by waitForStorageResize, which converges on the
+// current spec.storage.size rather than the size the resize started with, so the size may change mid-resize.
 func (r *Reconciler) Reconcile(ctx context.Context, doltdb *doltv1alpha.DoltDB) (ctrl.Result, error) {
 	if !shouldReconcileStorage(doltdb) {
 		return ctrl.Result{}, nil
 	}
-	if doltdb.IsWaitingForStorageResize() {
+	if doltdb.IsResizingStorage() {
 		return r.waitForStorageResize(ctx, doltdb)
 	}
 
@@ -72,64 +80,91 @@ func (r *Reconciler) Reconcile(ctx context.Context, doltdb *doltv1alpha.DoltDB) 
 	}
 	sizeCmp := desiredSize.Cmp(*existingSize)
 	if sizeCmp == 0 {
-		if doltdb.IsResizingStorage() {
-			return r.waitForStorageResize(ctx, doltdb)
-		}
 		return ctrl.Result{}, nil
 	}
 	if sizeCmp < 0 {
 		return ctrl.Result{}, fmt.Errorf("cannot decrease storage size from '%s' to '%s'", existingSize, desiredSize)
 	}
+	return r.startStorageResize(ctx, doltdb, &existingSts, *desiredSize)
+}
 
-	if err := patch.PatchStatus(ctx, r.Client, doltdb, func(status *doltv1alpha.DoltDBStatus) error {
-		conditions.SetReadyStorageResizing(status)
-		return nil
-	}); err != nil {
-		return ctrl.Result{}, fmt.Errorf("error patching status: %v", err)
+// startStorageResize grows the in-use PVCs and orphan-deletes the StatefulSet so that it can be recreated with the
+// new size. It is idempotent, so it is safe to re-run after an interrupted reconcile or against a stale cache.
+func (r *Reconciler) startStorageResize(ctx context.Context, doltdb *doltv1alpha.DoltDB, sts *appsv1.StatefulSet,
+	size resource.Quantity) (ctrl.Result, error) {
+	if !doltdb.IsResizingStorage() {
+		if err := patch.PatchStatus(ctx, r.Client, doltdb, func(status *doltv1alpha.DoltDBStatus) error {
+			conditions.SetReadyStorageResizing(status)
+			return nil
+		}); err != nil {
+			return ctrl.Result{}, fmt.Errorf("error patching status: %w", err)
+		}
 	}
 
-	if result, err := r.resizeInUsePVCs(ctx, doltdb, *desiredSize); !result.IsZero() || err != nil {
-		return result, err
+	if err := r.resizeInUsePVCs(ctx, doltdb, size); err != nil {
+		return ctrl.Result{}, err
 	}
-	if err := r.deleteStatefulSetOrphan(ctx, &existingSts); err != nil {
+	if err := r.deleteStatefulSetOrphan(ctx, sts); err != nil {
+		if apierrors.IsConflict(err) {
+			// The UID precondition failed: the StatefulSet read from the cache has already been replaced.
+			return ctrl.Result{RequeueAfter: requeueInterval}, nil
+		}
 		return ctrl.Result{}, err
 	}
 
-	if err := patch.PatchStatus(ctx, r.Client, doltdb, func(status *doltv1alpha.DoltDBStatus) error {
-		conditions.SetReadyWaitingStorageResize(status)
-		return nil
-	}); err != nil {
-		return ctrl.Result{}, fmt.Errorf("error patching status: %v", err)
+	if !doltdb.IsWaitingForStorageResize() {
+		if err := patch.PatchStatus(ctx, r.Client, doltdb, func(status *doltv1alpha.DoltDBStatus) error {
+			conditions.SetReadyWaitingStorageResize(status)
+			return nil
+		}); err != nil {
+			return ctrl.Result{}, fmt.Errorf("error patching status: %w", err)
+		}
 	}
-
-	return r.waitForStorageResize(ctx, doltdb)
+	return ctrl.Result{RequeueAfter: requeueInterval}, nil
 }
 
-func (r *Reconciler) resizeInUsePVCs(ctx context.Context, doltdb *doltv1alpha.DoltDB,
-	size resource.Quantity) (ctrl.Result, error) {
+// resizeInUsePVCs grows the storage request of the DoltDB PVCs to size. PVCs that are already at least that large are
+// left untouched, since PVCs cannot shrink and re-patching them is unnecessary.
+func (r *Reconciler) resizeInUsePVCs(ctx context.Context, doltdb *doltv1alpha.DoltDB, size resource.Quantity) error {
 	if !ptr.Deref(doltdb.Spec.Storage.ResizeInUseVolumes, true) {
-		return ctrl.Result{}, nil
+		return nil
 	}
 
 	pvcs, err := r.getStoragePVCs(ctx, doltdb)
 	if err != nil {
-		return ctrl.Result{}, err
+		return err
 	}
-	for _, pvc := range pvcs {
-		patch := client.MergeFrom(pvc.DeepCopy())
-		pvc.Spec.Resources.Requests[corev1.ResourceStorage] = size
-		if err := r.Patch(ctx, &pvc, patch); err != nil {
-			return ctrl.Result{}, fmt.Errorf("error patching PVC '%s': %v", pvc.Name, err)
+	for i := range pvcs {
+		p := &pvcs[i]
+		current := p.Spec.Resources.Requests[corev1.ResourceStorage]
+		if current.Cmp(size) >= 0 {
+			continue
+		}
+		pvcPatch := client.MergeFrom(p.DeepCopy())
+		if p.Spec.Resources.Requests == nil {
+			p.Spec.Resources.Requests = corev1.ResourceList{}
+		}
+		p.Spec.Resources.Requests[corev1.ResourceStorage] = size
+		if err := r.Patch(ctx, p, pvcPatch); err != nil {
+			return fmt.Errorf("error patching PVC '%s': %w", p.Name, err)
 		}
 	}
-	return ctrl.Result{}, nil
+	return nil
 }
 
+// deleteStatefulSetOrphan deletes the StatefulSet while leaving its pods running. It is a no-op when an orphan
+// deletion is already in progress. Any other in-progress deletion (e.g. foreground) is re-issued with the orphan
+// policy, which the API server applies to the pending deletion, so the pods are not cascade-deleted.
 func (r *Reconciler) deleteStatefulSetOrphan(ctx context.Context, sts *appsv1.StatefulSet) error {
-	if !sts.DeletionTimestamp.IsZero() {
+	if controllerutil.ContainsFinalizer(sts, metav1.FinalizerOrphanDependents) {
 		return nil
 	}
-	if err := r.Delete(ctx, sts, &client.DeleteOptions{PropagationPolicy: ptr.To(metav1.DeletePropagationOrphan)}); err != nil {
+	opts := []client.DeleteOption{client.PropagationPolicy(metav1.DeletePropagationOrphan)}
+	if sts.UID != "" {
+		// Only delete the StatefulSet that was inspected, never one that was recreated after the (cached) read.
+		opts = append(opts, client.Preconditions{UID: ptr.To(sts.UID)})
+	}
+	if err := r.Delete(ctx, sts, opts...); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
@@ -138,32 +173,38 @@ func (r *Reconciler) deleteStatefulSetOrphan(ctx context.Context, sts *appsv1.St
 	return nil
 }
 
+// waitForStorageResize drives a started resize to completion: it waits for the old StatefulSet to be deleted,
+// recreates it, waits for the PVCs to finish resizing and for the StatefulSet to be ready, and then marks the storage
+// as resized. If the StatefulSet is smaller than spec.storage.size, either because the resize was interrupted
+// before the StatefulSet was deleted or because the size grew again after it was recreated, the resize is restarted.
 func (r *Reconciler) waitForStorageResize(ctx context.Context, doltdb *doltv1alpha.DoltDB) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	logger.V(1).Info("Waiting for storage resize")
 
-	key := client.ObjectKeyFromObject(doltdb)
+	desiredSize := doltdb.Spec.Storage.Size
+	if desiredSize == nil {
+		return ctrl.Result{}, errors.New("invalid desired storage size")
+	}
+
 	var sts appsv1.StatefulSet
-	if err := r.Get(ctx, key, &sts); err != nil {
-		if apierrors.IsNotFound(err) {
-			logger.V(1).Info("Recreating StatefulSet for storage resize")
-			if result, err := r.statefulsetReconciler.Reconcile(ctx, doltdb); !result.IsZero() || err != nil {
-				return result, err
-			}
-			return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+	if err := r.Get(ctx, client.ObjectKeyFromObject(doltdb), &sts); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, fmt.Errorf("error getting StatefulSet: %w", err)
 		}
-		return ctrl.Result{}, err
+		return r.recreateStatefulSet(ctx, doltdb, *desiredSize)
 	}
 	if !sts.DeletionTimestamp.IsZero() {
 		logger.V(1).Info("Waiting for old StatefulSet to be deleted")
-		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+		return ctrl.Result{RequeueAfter: requeueInterval}, nil
 	}
-	if desiredSize := doltdb.Spec.Storage.Size; desiredSize != nil {
-		existingSize := stsobj.GetStorageSize(&sts, builder.DoltDataVolume)
-		if existingSize == nil || existingSize.Cmp(*desiredSize) < 0 {
-			logger.V(1).Info("Waiting for StatefulSet with resized storage")
-			return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
-		}
+
+	existingSize := stsobj.GetStorageSize(&sts, builder.DoltDataVolume)
+	if existingSize == nil {
+		return ctrl.Result{}, errors.New("invalid existing storage size")
+	}
+	if existingSize.Cmp(*desiredSize) < 0 {
+		logger.V(1).Info("StatefulSet storage is smaller than desired, resizing", "existing", existingSize, "desired", desiredSize)
+		return r.startStorageResize(ctx, doltdb, &sts, *desiredSize)
 	}
 
 	if ptr.Deref(doltdb.Spec.Storage.ResizeInUseVolumes, true) && ptr.Deref(doltdb.Spec.Storage.WaitForVolumeResize, true) {
@@ -174,7 +215,7 @@ func (r *Reconciler) waitForStorageResize(ctx context.Context, doltdb *doltv1alp
 		for _, p := range pvcs {
 			if pvc.IsResizing(&p) {
 				logger.V(1).Info("Waiting for PVC resize", "pvc", p.Name)
-				return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+				return ctrl.Result{RequeueAfter: requeueInterval}, nil
 			}
 		}
 	}
@@ -185,16 +226,32 @@ func (r *Reconciler) waitForStorageResize(ctx context.Context, doltdb *doltv1alp
 			"ready-replicas", sts.Status.ReadyReplicas,
 			"expected-replicas", doltdb.Spec.Replicas,
 		)
-		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+		return ctrl.Result{RequeueAfter: requeueInterval}, nil
 	}
 
 	if err := patch.PatchStatus(ctx, r.Client, doltdb, func(status *doltv1alpha.DoltDBStatus) error {
 		conditions.SetReadyStorageResized(status)
 		return nil
 	}); err != nil {
-		return ctrl.Result{}, fmt.Errorf("error patching status: %v", err)
+		return ctrl.Result{}, fmt.Errorf("error patching status: %w", err)
 	}
 	return ctrl.Result{}, nil
+}
+
+// recreateStatefulSet recreates the orphan-deleted StatefulSet from the current spec. The PVCs are grown to the
+// current size first, since spec.storage.size may have grown after they were patched, and the new
+// volumeClaimTemplates must not be larger than the existing PVCs.
+func (r *Reconciler) recreateStatefulSet(ctx context.Context, doltdb *doltv1alpha.DoltDB,
+	size resource.Quantity) (ctrl.Result, error) {
+	log.FromContext(ctx).V(1).Info("Recreating StatefulSet for storage resize")
+
+	if err := r.resizeInUsePVCs(ctx, doltdb, size); err != nil {
+		return ctrl.Result{}, err
+	}
+	if result, err := r.statefulsetReconciler.Reconcile(ctx, doltdb); !result.IsZero() || err != nil {
+		return result, err
+	}
+	return ctrl.Result{RequeueAfter: requeueInterval}, nil
 }
 
 func (r *Reconciler) getStoragePVCs(ctx context.Context, doltdb *doltv1alpha.DoltDB) ([]corev1.PersistentVolumeClaim, error) {

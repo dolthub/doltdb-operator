@@ -503,3 +503,51 @@ func TestReconcile_AdoptsOrphanAndRequeuesWhenPatchBumpsGenerationWithStaleCache
 	require.NotNil(t, controllerRef, "orphaned StatefulSet must be adopted with a controller ownerReference")
 	assert.Equal(t, doltdb.UID, controllerRef.UID)
 }
+
+// notFoundStatefulSetClient simulates an informer cache that has not yet observed a StatefulSet that exists in the
+// API server, e.g. one created by the previous reconcile.
+type notFoundStatefulSetClient struct {
+	client.Client
+}
+
+func (c *notFoundStatefulSetClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*appsv1.StatefulSet); ok {
+		return apierrors.NewNotFound(appsv1.Resource("statefulsets"), key.Name)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestReconcile_RequeuesWhenCreateFailsWithAlreadyExists(t *testing.T) {
+	scheme := newTestScheme(t)
+	doltdb := &doltv1alpha.DoltDB{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-doltdb",
+			Namespace: "default",
+			UID:       types.UID("dolt-uid"),
+		},
+		Spec: doltv1alpha.DoltDBSpec{
+			EngineVersion:  "1.41.0",
+			Replicas:       1,
+			UpdateStrategy: doltv1alpha.ReplicasFirstPrimaryLastUpdateType,
+		},
+	}
+	existingSts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-doltdb",
+			Namespace: "default",
+		},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas: ptr.To(int32(1)),
+		},
+	}
+
+	baseClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(doltdb, existingSts).
+		Build()
+	r := NewReconciler(&notFoundStatefulSetClient{Client: baseClient}, nil, builder.NewBuilder(scheme))
+
+	result, err := r.Reconcile(context.Background(), doltdb)
+	require.NoError(t, err, "AlreadyExists from a stale cache must not fail the phase")
+	assert.False(t, result.IsZero(), "must requeue so the next reconcile sees the existing StatefulSet")
+}

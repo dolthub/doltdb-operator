@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -25,6 +26,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 func newTestScheme(t *testing.T) *runtime.Scheme {
@@ -99,48 +101,101 @@ func newTestPVC(doltdb *doltv1alpha.DoltDB, size string) *corev1.PersistentVolum
 	}
 }
 
-// orphanDeleteClient simulates real Kubernetes DeletePropagationOrphan behavior and informer cache lag:
-// Delete marks the StatefulSet as terminating with an orphan finalizer (bumping ResourceVersion)
-// rather than removing it immediately, and optionally serves a stale pre-delete StatefulSet on Get
-// until released.
+// orphanDeleteClient simulates how the API server and informer cache behave around an orphan delete of a
+// StatefulSet: Delete marks the StatefulSet as terminating with the orphan finalizer (bumping ResourceVersion)
+// instead of removing it, a repeated Delete of a terminating StatefulSet is accepted without changes, and Get can
+// serve a stale or missing StatefulSet to simulate informer cache lag.
 type orphanDeleteClient struct {
 	client.Client
-	staleSts          *appsv1.StatefulSet
+	// lagAfterDelete makes Get keep serving the pre-delete StatefulSet after Delete, until staleSts is cleared.
+	lagAfterDelete bool
+	staleSts       *appsv1.StatefulSet
+	// hideSts makes Get return NotFound for StatefulSets, as if the cache had not observed a created StatefulSet.
+	hideSts bool
+
+	deleteCalls       int
 	deletePropagation *metav1.DeletionPropagation
 }
 
 func (c *orphanDeleteClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	if sts, ok := obj.(*appsv1.StatefulSet); ok && c.staleSts != nil && key == client.ObjectKeyFromObject(c.staleSts) {
-		c.staleSts.DeepCopyInto(sts)
-		return nil
+	if sts, ok := obj.(*appsv1.StatefulSet); ok {
+		if c.hideSts {
+			return apierrors.NewNotFound(appsv1.Resource("statefulsets"), key.Name)
+		}
+		if c.staleSts != nil && key == client.ObjectKeyFromObject(c.staleSts) {
+			c.staleSts.DeepCopyInto(sts)
+			return nil
+		}
 	}
 	return c.Client.Get(ctx, key, obj, opts...)
 }
 
 func (c *orphanDeleteClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
-	if sts, ok := obj.(*appsv1.StatefulSet); ok {
-		var deleteOpts client.DeleteOptions
-		for _, opt := range opts {
-			opt.ApplyToDelete(&deleteOpts)
-		}
-		c.deletePropagation = deleteOpts.PropagationPolicy
-
-		var live appsv1.StatefulSet
-		if err := c.Client.Get(ctx, client.ObjectKeyFromObject(sts), &live); err != nil {
-			return err
-		}
-		// Keep a stale pre-delete copy to simulate informer cache lag immediately after Delete.
-		c.staleSts = live.DeepCopy()
-
-		// Add the orphan finalizer before Delete so the fake client sets DeletionTimestamp
-		// and bumps ResourceVersion instead of immediately deleting the object.
-		live.Finalizers = append(live.Finalizers, metav1.FinalizerOrphanDependents)
-		if err := c.Client.Update(ctx, &live); err != nil {
-			return err
-		}
-		return c.Client.Delete(ctx, &live)
+	sts, ok := obj.(*appsv1.StatefulSet)
+	if !ok {
+		return c.Client.Delete(ctx, obj, opts...)
 	}
-	return c.Client.Delete(ctx, obj, opts...)
+	var deleteOpts client.DeleteOptions
+	for _, opt := range opts {
+		opt.ApplyToDelete(&deleteOpts)
+	}
+	c.deleteCalls++
+	c.deletePropagation = deleteOpts.PropagationPolicy
+
+	var live appsv1.StatefulSet
+	if err := c.Client.Get(ctx, client.ObjectKeyFromObject(sts), &live); err != nil {
+		return err
+	}
+	if !live.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	if c.lagAfterDelete {
+		c.staleSts = live.DeepCopy()
+	}
+	// Add the orphan finalizer before Delete so the fake client sets DeletionTimestamp
+	// and bumps ResourceVersion instead of immediately deleting the object.
+	controllerutil.AddFinalizer(&live, metav1.FinalizerOrphanDependents)
+	if err := c.Client.Update(ctx, &live); err != nil {
+		return err
+	}
+	return c.Client.Delete(ctx, &live)
+}
+
+// finishOrphanDeletion simulates the garbage collector completing the orphan deletion of a terminating StatefulSet.
+func finishOrphanDeletion(ctx context.Context, t *testing.T, c client.Client, key client.ObjectKey) {
+	t.Helper()
+	var sts appsv1.StatefulSet
+	require.NoError(t, c.Get(ctx, key, &sts))
+	require.False(t, sts.DeletionTimestamp.IsZero(), "StatefulSet must be terminating")
+	sts.Finalizers = nil
+	require.NoError(t, c.Update(ctx, &sts))
+	require.True(t, apierrors.IsNotFound(c.Get(ctx, key, &sts)), "StatefulSet must be deleted")
+}
+
+func requireStatefulSetSize(ctx context.Context, t *testing.T, c client.Client, key client.ObjectKey, size string) {
+	t.Helper()
+	var sts appsv1.StatefulSet
+	require.NoError(t, c.Get(ctx, key, &sts))
+	stsSize := stsobj.GetStorageSize(&sts, builder.DoltDataVolume)
+	require.NotNil(t, stsSize)
+	assert.Equal(t, 0, stsSize.Cmp(resource.MustParse(size)), "StatefulSet size: got %s, want %s", stsSize, size)
+}
+
+func requirePVCSize(ctx context.Context, t *testing.T, c client.Client, key client.ObjectKey, size string) {
+	t.Helper()
+	var pvc corev1.PersistentVolumeClaim
+	require.NoError(t, c.Get(ctx, key, &pvc))
+	pvcSize := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
+	assert.Equal(t, 0, pvcSize.Cmp(resource.MustParse(size)), "PVC size: got %s, want %s", pvcSize.String(), size)
+}
+
+func markStatefulSetReady(ctx context.Context, t *testing.T, c client.Client, key client.ObjectKey, replicas int32) {
+	t.Helper()
+	var sts appsv1.StatefulSet
+	require.NoError(t, c.Get(ctx, key, &sts))
+	sts.Status.Replicas = replicas
+	sts.Status.ReadyReplicas = replicas
+	require.NoError(t, c.Status().Update(ctx, &sts))
 }
 
 func TestReconcile_ResizeCompletesWithOrphanDeleteAndCacheLag(t *testing.T) {
@@ -150,6 +205,142 @@ func TestReconcile_ResizeCompletesWithOrphanDeleteAndCacheLag(t *testing.T) {
 	doltdb := newTestDoltDB("10Gi")
 	existingSts := newTestStatefulSet(doltdb, "5Gi", 1)
 	existingPVC := newTestPVC(doltdb, "5Gi")
+	stsKey := client.ObjectKeyFromObject(existingSts)
+	pvcKey := client.ObjectKeyFromObject(existingPVC)
+
+	baseClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&doltv1alpha.DoltDB{}, &appsv1.StatefulSet{}).
+		WithObjects(doltdb, existingSts, existingPVC).
+		Build()
+	wrappedClient := &orphanDeleteClient{Client: baseClient, lagAfterDelete: true}
+
+	stsReconciler := statefulset.NewReconciler(wrappedClient, nil, builder.NewBuilder(scheme))
+	r := NewReconciler(wrappedClient, stsReconciler)
+
+	// Reconcile 1: resizes PVC, orphan-deletes the 5Gi StatefulSet, and enters WaitStorageResize.
+	res, err := r.Reconcile(ctx, doltdb)
+	require.NoError(t, err)
+	assert.Equal(t, 1*time.Second, res.RequeueAfter)
+	assert.Equal(t, 1, wrappedClient.deleteCalls)
+	require.NotNil(t, wrappedClient.deletePropagation)
+	assert.Equal(t, metav1.DeletePropagationOrphan, *wrappedClient.deletePropagation)
+	assert.True(t, doltdb.IsWaitingForStorageResize())
+	assert.False(t, meta.IsStatusConditionTrue(doltdb.Status.Conditions, doltv1alpha.ConditionTypeStorageResized))
+	requirePVCSize(ctx, t, baseClient, pvcKey, "10Gi")
+
+	// Reconcile 2: the cache still returns the pre-delete 5Gi StatefulSet with ReadyReplicas=1. Re-running the
+	// resize against it must be harmless, and must not mark StorageResized=True prematurely.
+	res, err = r.Reconcile(ctx, doltdb)
+	require.NoError(t, err)
+	assert.Equal(t, 1*time.Second, res.RequeueAfter)
+	assert.True(t, doltdb.IsWaitingForStorageResize())
+	requirePVCSize(ctx, t, baseClient, pvcKey, "10Gi")
+
+	// Reconcile 3: cache catches up and now sees the terminating 5Gi StatefulSet. Must keep waiting.
+	wrappedClient.staleSts = nil
+	res, err = r.Reconcile(ctx, doltdb)
+	require.NoError(t, err)
+	assert.Equal(t, 1*time.Second, res.RequeueAfter)
+	assert.True(t, doltdb.IsWaitingForStorageResize())
+
+	// Reconcile 4: old StatefulSet is gone; waitForStorageResize recreates it with 10Gi and requeues.
+	finishOrphanDeletion(ctx, t, baseClient, stsKey)
+	res, err = r.Reconcile(ctx, doltdb)
+	require.NoError(t, err)
+	assert.Equal(t, 1*time.Second, res.RequeueAfter)
+	assert.True(t, doltdb.IsWaitingForStorageResize())
+	requireStatefulSetSize(ctx, t, baseClient, stsKey, "10Gi")
+
+	// Reconcile 5: the cache has not observed the recreated StatefulSet yet, so recreating it again fails with
+	// AlreadyExists. Must requeue rather than fail the phase.
+	wrappedClient.hideSts = true
+	res, err = r.Reconcile(ctx, doltdb)
+	require.NoError(t, err)
+	assert.False(t, res.IsZero())
+	assert.True(t, doltdb.IsWaitingForStorageResize())
+	wrappedClient.hideSts = false
+
+	// Reconcile 6: recreated StatefulSet becomes ready; storage resize completes.
+	markStatefulSetReady(ctx, t, baseClient, stsKey, 1)
+	res, err = r.Reconcile(ctx, doltdb)
+	require.NoError(t, err)
+	assert.True(t, res.IsZero())
+	assert.True(t, meta.IsStatusConditionTrue(doltdb.Status.Conditions, doltv1alpha.ConditionTypeStorageResized))
+	assert.False(t, doltdb.IsResizingStorage())
+}
+
+func TestReconcile_RestartsResizeWhenStatefulSetIsSmallerThanDesired(t *testing.T) {
+	tests := []struct {
+		name         string
+		setCondition func(conditions.Conditioner)
+	}{
+		{
+			// spec.storage.size grew again after the StatefulSet was recreated for an earlier resize.
+			name:         "size grew while waiting for resize",
+			setCondition: conditions.SetReadyWaitingStorageResize,
+		},
+		{
+			// The resize was interrupted after StorageResized=False was set but before the StatefulSet was deleted.
+			name:         "resize interrupted before StatefulSet deletion",
+			setCondition: conditions.SetReadyStorageResizing,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := newTestScheme(t)
+
+			doltdb := newTestDoltDB("20Gi")
+			tt.setCondition(&doltdb.Status)
+			existingSts := newTestStatefulSet(doltdb, "10Gi", 1)
+			existingPVC := newTestPVC(doltdb, "10Gi")
+			stsKey := client.ObjectKeyFromObject(existingSts)
+			pvcKey := client.ObjectKeyFromObject(existingPVC)
+
+			baseClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithStatusSubresource(&doltv1alpha.DoltDB{}, &appsv1.StatefulSet{}).
+				WithObjects(doltdb, existingSts, existingPVC).
+				Build()
+			wrappedClient := &orphanDeleteClient{Client: baseClient}
+			stsReconciler := statefulset.NewReconciler(wrappedClient, nil, builder.NewBuilder(scheme))
+			r := NewReconciler(wrappedClient, stsReconciler)
+
+			// The live 10Gi StatefulSet must be replaced rather than waited on forever.
+			res, err := r.Reconcile(ctx, doltdb)
+			require.NoError(t, err)
+			assert.Equal(t, 1*time.Second, res.RequeueAfter)
+			assert.Equal(t, 1, wrappedClient.deleteCalls)
+			require.NotNil(t, wrappedClient.deletePropagation)
+			assert.Equal(t, metav1.DeletePropagationOrphan, *wrappedClient.deletePropagation)
+			assert.True(t, doltdb.IsWaitingForStorageResize())
+			requirePVCSize(ctx, t, baseClient, pvcKey, "20Gi")
+
+			finishOrphanDeletion(ctx, t, baseClient, stsKey)
+			res, err = r.Reconcile(ctx, doltdb)
+			require.NoError(t, err)
+			assert.Equal(t, 1*time.Second, res.RequeueAfter)
+			requireStatefulSetSize(ctx, t, baseClient, stsKey, "20Gi")
+
+			markStatefulSetReady(ctx, t, baseClient, stsKey, 1)
+			res, err = r.Reconcile(ctx, doltdb)
+			require.NoError(t, err)
+			assert.True(t, res.IsZero())
+			assert.True(t, meta.IsStatusConditionTrue(doltdb.Status.Conditions, doltv1alpha.ConditionTypeStorageResized))
+		})
+	}
+}
+
+func TestReconcile_RecreatesWithLatestSizeWhenSizeGrowsDuringDeletion(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+
+	doltdb := newTestDoltDB("10Gi")
+	existingSts := newTestStatefulSet(doltdb, "5Gi", 1)
+	existingPVC := newTestPVC(doltdb, "5Gi")
+	stsKey := client.ObjectKeyFromObject(existingSts)
+	pvcKey := client.ObjectKeyFromObject(existingPVC)
 
 	baseClient := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -157,63 +348,78 @@ func TestReconcile_ResizeCompletesWithOrphanDeleteAndCacheLag(t *testing.T) {
 		WithObjects(doltdb, existingSts, existingPVC).
 		Build()
 	wrappedClient := &orphanDeleteClient{Client: baseClient}
-
 	stsReconciler := statefulset.NewReconciler(wrappedClient, nil, builder.NewBuilder(scheme))
 	r := NewReconciler(wrappedClient, stsReconciler)
 
-	// Reconcile 1: resizes PVC, orphan-deletes the 5Gi StatefulSet, and enters WaitStorageResize.
-	// Even though the cache still returns the pre-delete 5Gi StatefulSet with ReadyReplicas=1,
-	// it must requeue rather than prematurely marking StorageResized=True or getting stuck in ResizingStorage.
 	res, err := r.Reconcile(ctx, doltdb)
 	require.NoError(t, err)
 	assert.Equal(t, 1*time.Second, res.RequeueAfter)
-	require.NotNil(t, wrappedClient.deletePropagation)
-	assert.Equal(t, metav1.DeletePropagationOrphan, *wrappedClient.deletePropagation)
 	assert.True(t, doltdb.IsWaitingForStorageResize())
-	assert.False(t, meta.IsStatusConditionTrue(doltdb.Status.Conditions, doltv1alpha.ConditionTypeStorageResized))
+	requirePVCSize(ctx, t, baseClient, pvcKey, "10Gi")
 
-	var resizedPVC corev1.PersistentVolumeClaim
-	require.NoError(t, baseClient.Get(ctx, client.ObjectKeyFromObject(existingPVC), &resizedPVC))
-	pvcSize := resizedPVC.Spec.Resources.Requests[corev1.ResourceStorage]
-	assert.Equal(t, 0, pvcSize.Cmp(resource.MustParse("10Gi")))
+	// spec.storage.size grows while the old StatefulSet is still terminating.
+	doltdb.Spec.Storage.Size = ptr.To(resource.MustParse("20Gi"))
+	require.NoError(t, baseClient.Update(ctx, doltdb))
+	finishOrphanDeletion(ctx, t, baseClient, stsKey)
 
-	// Reconcile 2: cache catches up and now sees the terminating 5Gi StatefulSet (DeletionTimestamp != nil).
-	// Must keep waiting rather than marking StorageResized=True.
-	wrappedClient.staleSts = nil
+	// The StatefulSet is recreated from the latest spec, so the PVCs must be grown to match it.
 	res, err = r.Reconcile(ctx, doltdb)
 	require.NoError(t, err)
 	assert.Equal(t, 1*time.Second, res.RequeueAfter)
 	assert.True(t, doltdb.IsWaitingForStorageResize())
+	requireStatefulSetSize(ctx, t, baseClient, stsKey, "20Gi")
+	requirePVCSize(ctx, t, baseClient, pvcKey, "20Gi")
+}
 
-	// Simulate Kubernetes orphan GC finishing deletion of the old StatefulSet.
-	var terminatingSts appsv1.StatefulSet
-	require.NoError(t, baseClient.Get(ctx, client.ObjectKeyFromObject(existingSts), &terminatingSts))
-	require.False(t, terminatingSts.DeletionTimestamp.IsZero())
-	terminatingSts.Finalizers = nil
-	require.NoError(t, baseClient.Update(ctx, &terminatingSts))
+func TestReconcile_OrphanDeletesStatefulSetAlreadyBeingDeleted(t *testing.T) {
+	tests := []struct {
+		name            string
+		finalizer       string
+		wantDeleteCalls int
+	}{
+		{
+			name:            "foreground deletion is re-issued as orphan",
+			finalizer:       metav1.FinalizerDeleteDependents,
+			wantDeleteCalls: 1,
+		},
+		{
+			name:            "orphan deletion is not re-issued",
+			finalizer:       metav1.FinalizerOrphanDependents,
+			wantDeleteCalls: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := newTestScheme(t)
 
-	// Reconcile 3: old StatefulSet is gone; waitForStorageResize recreates it with 10Gi and requeues.
-	res, err = r.Reconcile(ctx, doltdb)
-	require.NoError(t, err)
-	assert.Equal(t, 1*time.Second, res.RequeueAfter)
-	assert.True(t, doltdb.IsWaitingForStorageResize())
+			doltdb := newTestDoltDB("10Gi")
+			existingSts := newTestStatefulSet(doltdb, "5Gi", 1)
+			existingSts.DeletionTimestamp = ptr.To(metav1.Now())
+			existingSts.Finalizers = []string{tt.finalizer}
+			existingPVC := newTestPVC(doltdb, "5Gi")
 
-	var recreatedSts appsv1.StatefulSet
-	require.NoError(t, baseClient.Get(ctx, client.ObjectKeyFromObject(existingSts), &recreatedSts))
-	recreatedSize := stsobj.GetStorageSize(&recreatedSts, builder.DoltDataVolume)
-	require.NotNil(t, recreatedSize)
-	assert.Equal(t, 0, recreatedSize.Cmp(resource.MustParse("10Gi")))
+			baseClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithStatusSubresource(&doltv1alpha.DoltDB{}, &appsv1.StatefulSet{}).
+				WithObjects(doltdb, existingSts, existingPVC).
+				Build()
+			wrappedClient := &orphanDeleteClient{Client: baseClient}
+			stsReconciler := statefulset.NewReconciler(wrappedClient, nil, builder.NewBuilder(scheme))
+			r := NewReconciler(wrappedClient, stsReconciler)
 
-	// Reconcile 4: recreated StatefulSet becomes ready; storage resize completes.
-	recreatedSts.Status.Replicas = 1
-	recreatedSts.Status.ReadyReplicas = 1
-	require.NoError(t, baseClient.Status().Update(ctx, &recreatedSts))
-
-	res, err = r.Reconcile(ctx, doltdb)
-	require.NoError(t, err)
-	assert.True(t, res.IsZero())
-	assert.True(t, meta.IsStatusConditionTrue(doltdb.Status.Conditions, doltv1alpha.ConditionTypeStorageResized))
-	assert.False(t, doltdb.IsResizingStorage())
+			res, err := r.Reconcile(ctx, doltdb)
+			require.NoError(t, err)
+			assert.Equal(t, 1*time.Second, res.RequeueAfter)
+			assert.Equal(t, tt.wantDeleteCalls, wrappedClient.deleteCalls)
+			if tt.wantDeleteCalls > 0 {
+				require.NotNil(t, wrappedClient.deletePropagation)
+				assert.Equal(t, metav1.DeletePropagationOrphan, *wrappedClient.deletePropagation)
+			}
+			assert.True(t, doltdb.IsWaitingForStorageResize())
+			requirePVCSize(ctx, t, baseClient, client.ObjectKeyFromObject(existingPVC), "10Gi")
+		})
+	}
 }
 
 func TestReconcile_RecoversFromInterruptedResizingCondition(t *testing.T) {
