@@ -173,7 +173,9 @@ func (r *Reconciler) reconcileStatefulSet(ctx context.Context, doltdb *doltv1alp
 
 	sts, err := r.reconcileWithUpdates(ctx, doltdb, desiredSts)
 	if err != nil {
-		if apierrors.IsConflict(err) {
+		// Conflict: the cached StatefulSet is stale. AlreadyExists: the cache has not yet observed a StatefulSet
+		// created by an earlier reconcile. Either way, retry once the cache has caught up.
+		if apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) {
 			return ctrl.Result{Requeue: true}, nil
 		}
 		return ctrl.Result{}, fmt.Errorf("error reconciling StatefulSet: %w", err)
